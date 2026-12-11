@@ -1421,7 +1421,8 @@
     const root = compileProto([], true, ast.body);
 
     if (opts && opts.junkInjection && rng) {
-      const decoyCount = rng.nextInt(2, 3);
+      const maxDecoys = Math.max(0, Math.min(6, Number(opts.decoyPrototypes !== undefined ? opts.decoyPrototypes : 3)));
+      const decoyCount = maxDecoys === 0 ? 0 : rng.nextInt(Math.min(1, maxDecoys), maxDecoys);
       for (let d = 0; d < decoyCount; d++) {
         root.protos.push({
           params: rng.nextInt(1, 3),
@@ -1448,12 +1449,29 @@
   function obfuscate(source, options = {}) {
     const seed = options.seed !== undefined ? (options.seed >>> 0) : ((Math.random() * 0xFFFFFFFF) >>> 0);
     const rng = createRNG(seed);
+    function sanitizePrefix(raw) {
+      if (!raw || typeof raw !== 'string') return '';
+      const map = { 'ç':'c','Ç':'C','ğ':'g','Ğ':'G','ı':'i','İ':'I','ö':'o','Ö':'O','ş':'s','Ş':'S','ü':'u','Ü':'U' };
+      let s = raw.replace(/[çÇğĞıİöÖşŞüÜ]/g, ch => map[ch] || ch).replace(/[^A-Za-z0-9_]/g, '');
+      if (!s) return '';
+      if (/^[0-9]/.test(s)) s = '_' + s;
+      return s;
+    }
     const opts = {
       controlFlowFlattening: options.controlFlowFlattening !== false,
       constantEncryption: options.constantEncryption !== false,
       antiTamper: options.antiTamper !== false,
+      antiHook: options.antiHook !== false,
+      antiDump: options.antiDump !== false,
       junkInjection: options.junkInjection !== false,
+      fakeOpcodeCount: options.fakeOpcodeCount !== undefined ? Math.max(0, Math.min(32, Number(options.fakeOpcodeCount))) : 32,
+      decoyPrototypes: options.decoyPrototypes !== undefined ? Math.max(0, Math.min(6, Number(options.decoyPrototypes))) : 3,
       identStyle: options.identStyle || 'lIlI',
+      varPrefix: sanitizePrefix(options.varPrefix || ''),
+      varLength: Math.max(4, Math.min(16, Number(options.varLength || 10))),
+      tamperMessage: (typeof options.tamperMessage === 'string' && options.tamperMessage.length > 0) ? options.tamperMessage : 'hell nah',
+      watermark: typeof options.watermark === 'string' ? options.watermark.trim() : '',
+      wasmCore: options.wasmCore || null,
       minify: options.minify !== false
     };
 
@@ -1462,7 +1480,8 @@
     const rootProto = compileChunk(ast, rng, opts);
 
     // Randomize opcode mapping including 20 fake/decoy opcodes
-    const allOps = opts.junkInjection ? REAL_OPS.concat(FAKE_OPS) : REAL_OPS.slice();
+    const activeFakes = opts.junkInjection ? FAKE_OPS.slice(0, opts.fakeOpcodeCount) : [];
+    const allOps = REAL_OPS.concat(activeFakes);
     const opPerm = rng.shuffle(allOps);
     const opMap = {};
     opPerm.forEach((name, idx) => { opMap[name] = idx; });
@@ -1575,49 +1594,66 @@
 
     serializeProto(rootProto);
 
-    // Integrity checksum over plaintext bytecode (20-bit state, 31-bit safe)
+    const masterKey = rng.nextInt(10000, 1048575);
     let checksum = chkInit & 0xFFFFF;
-    for (let i = 0; i < bytes.length; i++) {
-      checksum = (checksum ^ bytes[i]) & 0xFFFFF;
-      checksum = (checksum * chkPrime) & 0xFFFFF;
+    let encBytes;
+
+    if (opts.wasmCore && typeof opts.wasmCore.encrypt_vm_payload === 'function') {
+      const res = opts.wasmCore.encrypt_vm_payload(
+        new Uint8Array(bytes),
+        new Uint8Array(sbox),
+        masterKey >>> 0,
+        lcgA >>> 0,
+        lcgC >>> 0,
+        streamMul >>> 0,
+        feistelKey1 >>> 0,
+        feistelKey2 >>> 0,
+        chkInit >>> 0,
+        chkPrime >>> 0
+      );
+      const n = bytes.length;
+      encBytes = res.slice(0, n);
+      checksum = (res[n] | (res[n + 1] << 8) | (res[n + 2] << 16) | (res[n + 3] << 24)) >>> 0;
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        checksum = (checksum ^ bytes[i]) & 0xFFFFF;
+        checksum = (checksum * chkPrime) & 0xFFFFF;
+      }
+      encBytes = new Uint8Array(bytes.length);
+      let ks = masterKey;
+      for (let i = 0; i < bytes.length; i++) {
+        ks = (ks * lcgA + lcgC) & 0xFFFFF;
+        const mask = ((ks >>> 12) ^ (i * streamMul)) & 0xFF;
+        encBytes[i] = (bytes[i] ^ mask) & 0xFF;
+      }
+      for (let i = 0; i < encBytes.length; i++) {
+        encBytes[i] = sbox[encBytes[i]];
+      }
+      for (let i = 1; i < encBytes.length; i++) {
+        encBytes[i] = (encBytes[i] ^ ((encBytes[i - 1] + feistelKey1) & 0xFF)) & 0xFF;
+      }
+      for (let i = encBytes.length - 2; i >= 0; i--) {
+        encBytes[i] = (encBytes[i] ^ ((encBytes[i + 1] + feistelKey2) & 0xFF)) & 0xFF;
+      }
     }
 
-    // Bind opSalt2 to checksum so tampering corrupts opcode decoding even if check is bypassed
     const opSalt2Bound = (opSalt2 ^ (checksum & 0xFF)) & 0xFF;
 
-    // Round 1: 20-bit LCG + rolling XOR stream cipher (31-bit safe)
-    const masterKey = rng.nextInt(10000, 1048575);
-    const encBytes = new Uint8Array(bytes.length);
-    let ks = masterKey;
-    for (let i = 0; i < bytes.length; i++) {
-      ks = (ks * lcgA + lcgC) & 0xFFFFF;
-      const mask = ((ks >>> 12) ^ (i * streamMul)) & 0xFF;
-      encBytes[i] = (bytes[i] ^ mask) & 0xFF;
-    }
-
-    // Round 2: 256-byte Bijective S-Box substitution
-    for (let i = 0; i < encBytes.length; i++) {
-      encBytes[i] = sbox[encBytes[i]];
-    }
-
-    // Round 3: Forward + Backward Feistel diffusion
-    for (let i = 1; i < encBytes.length; i++) {
-      encBytes[i] = (encBytes[i] ^ ((encBytes[i - 1] + feistelKey1) & 0xFF)) & 0xFF;
-    }
-    for (let i = encBytes.length - 2; i >= 0; i--) {
-      encBytes[i] = (encBytes[i] ^ ((encBytes[i + 1] + feistelKey2) & 0xFF)) & 0xFF;
-    }
-
-    // Encode with shuffled 64-char alphabet
     const baseChars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_~'.split('');
     const alpha = rng.shuffle(baseChars).join('');
     let payload = '';
-    for (let i = 0; i < encBytes.length; i += 3) {
-      const b0 = encBytes[i];
-      const b1 = i + 1 < encBytes.length ? encBytes[i + 1] : 0;
-      const b2 = i + 2 < encBytes.length ? encBytes[i + 2] : 0;
-      const n = (b0 << 16) | (b1 << 8) | b2;
-      payload += alpha[(n >>> 18) & 63] + alpha[(n >>> 12) & 63] + alpha[(n >>> 6) & 63] + alpha[n & 63];
+    if (opts.wasmCore && typeof opts.wasmCore.base64_encode_custom === 'function') {
+      const alphaBytes = new Uint8Array(alpha.length);
+      for (let i = 0; i < alpha.length; i++) alphaBytes[i] = alpha.charCodeAt(i);
+      payload = opts.wasmCore.base64_encode_custom(encBytes, alphaBytes);
+    } else {
+      for (let i = 0; i < encBytes.length; i += 3) {
+        const b0 = encBytes[i];
+        const b1 = i + 1 < encBytes.length ? encBytes[i + 1] : 0;
+        const b2 = i + 2 < encBytes.length ? encBytes[i + 2] : 0;
+        const n = (b0 << 16) | (b1 << 8) | b2;
+        payload += alpha[(n >>> 18) & 63] + alpha[(n >>> 12) & 63] + alpha[(n >>> 6) & 63] + alpha[n & 63];
+      }
     }
     const padLen = (3 - (encBytes.length % 3)) % 3;
 
@@ -1642,7 +1678,7 @@
     }
 
     // Encrypt "hell nah" stealthily so it never appears in plaintext
-    const trapMsg = 'hell nah';
+    const trapMsg = opts.tamperMessage;
     const trapKey = rng.nextInt(17, 241);
     const trapMul = rng.nextInt(3, 19);
     const trapEnc = [];
@@ -1672,17 +1708,31 @@
     let idCounter = 0;
     function g() {
       let name;
+      const pfx = opts.varPrefix ? (opts.varPrefix + '_') : '';
+      const len = opts.varLength;
       do {
         idCounter++;
         if (opts.identStyle === 'lIlI') {
           const chars = ['l', 'I', '1'];
           let s = rng.nextInt(0, 1) ? 'l' : 'I';
-          for (let k = 0; k < 11; k++) s += chars[rng.nextInt(0, 2)];
-          name = s;
+          for (let k = 0; k < len; k++) s += chars[rng.nextInt(0, 2)];
+          name = pfx + s;
         } else if (opts.identStyle === 'hex') {
-          name = '_0x' + (rng.nextU32().toString(16).padStart(6, '0'));
+          const hexLen = Math.max(4, Math.min(8, len));
+          name = (pfx ? pfx + '0x' : '_0x') + (rng.nextU32().toString(16).padStart(hexLen, '0').slice(0, hexLen));
+        } else if (opts.identStyle === 'underscore') {
+          const alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+          let s = '_'.repeat(Math.max(2, Math.min(5, Math.floor(len / 2))));
+          for (let k = 0; k < Math.max(3, len - 2); k++) s += alnum[rng.nextInt(0, alnum.length - 1)];
+          name = pfx + s;
+        } else if (opts.identStyle === 'random') {
+          const alpha = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+          const alnum = alpha + '0123456789_';
+          let s = alpha[rng.nextInt(0, alpha.length - 1)];
+          for (let k = 0; k < len - 1; k++) s += alnum[rng.nextInt(0, alnum.length - 1)];
+          name = pfx + s;
         } else {
-          name = '_' + idCounter.toString(36);
+          name = (pfx || '_') + idCounter.toString(36);
         }
       } while (usedIds.has(name) || KEYWORDS.has(name));
       usedIds.add(name);
@@ -1848,6 +1898,7 @@
     bodyParts.push(`local ${v.opSaltVar}=${rng.nextInt(17, 99)};`);
     bodyParts.push(`local ${v.tamperFlag}=false;local ${v.trapTbl}={${trapEnc.map(x => obfNum(x)).join(',')}};local function ${v.trapFn}()local ${v.t1}={};for ${v.i}=1,#${v.trapTbl} do ${v.t1}[${v.i}]=${v.schar}(${v.bxor}(${v.trapTbl}[${v.i}],(${trapKey}+(${v.i}-1)*${trapMul})%256)) end;${v.printFn}(${v.tconcat}(${v.t1})) end;`);
 
+    if (opts.antiHook) { bodyParts.push(`if ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" or ${v.type}(${v.getmetatable})~="function" then ${v.trapFn}();return end;`); bodyParts.push(`if ${v.type}(debug)=="table" and ${v.type}(debug.getinfo)=="function" then local ${v.t1}=debug.getinfo(${v.pcallFn},"S");if ${v.t1} and ${v.t1}.what and ${v.t1}.what~="C" then ${v.trapFn}();return end end;`); }
     // Interleaved payload + decoy chunk reconstruction
     bodyParts.push(`local ${v.chunkTbl}={${chunkPool.map(c => `"${c}"`).join(',')}};`);
     bodyParts.push(`local ${v.idxTbl}={${realIndices.map(idx => obfNum(idx)).join(',')}};`);
@@ -1936,6 +1987,7 @@
 
     // Wrap proto decoding in pcall so structural corruption prints "hell nahhhh"
     bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then ${v.trapFn}();return end;`);
+    if (opts.antiDump) { bodyParts.push(`${v.chunkTbl}=nil;${v.idxTbl}=nil;${v.payloadBuf}=nil;${v.payload}=nil;${v.raw}=nil;`); }
 
     bodyParts.push(`local function ${v.readUp}(${v.uArg})if ${v.uArg}[1]==1 then return ${v.uArg}[2] else return ${v.uArg}[2][${v.uArg}[3]] end end;`);
     bodyParts.push(`local function ${v.writeUp}(${v.uArg},${v.uVal})if ${v.uArg}[1]==1 then ${v.uArg}[2]=${v.uVal} else ${v.uArg}[2][${v.uArg}[3]]=${v.uVal} end end;`);
@@ -1957,13 +2009,23 @@
     bodyParts.push(`end)(...)`);
 
     const sep = opts.minify ? '' : '\n';
-    const stage1 = bodyParts.join(sep);
+    let stage1 = bodyParts.join(sep);
+    if (opts.watermark && !options.doubleVmify) {
+      const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
+      stage1 = `--[[ ${cleanWm} ]]` + (opts.minify ? '' : '\n') + stage1;
+    }
     if (options.doubleVmify) {
-      return obfuscate(stage1, {
+      let stage2 = obfuscate(stage1, {
         ...options,
         doubleVmify: false,
+        watermark: '',
         seed: (seed ^ 0x5A5A5A5A) >>> 0
       });
+      if (opts.watermark) {
+        const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
+        stage2 = `--[[ ${cleanWm} ]]` + (opts.minify ? '' : '\n') + stage2;
+      }
+      return stage2;
     }
     return stage1;
   }
