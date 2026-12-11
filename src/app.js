@@ -262,6 +262,9 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         antiTamper: document.getElementById('optAntiTamper').checked,
         antiHook: document.getElementById('optAntiHook').checked,
         antiDump: document.getElementById('optAntiDump').checked,
+        antiSpy: document.getElementById('optAntiSpy').checked,
+        mbaNumbers: document.getElementById('optMBA').checked,
+        superoperators: document.getElementById('optSuperOps').checked,
         junkInjection: document.getElementById('optJunk').checked,
         fakeOpcodeCount: Number(elFakeOpCount.value),
         decoyPrototypes: Number(elDecoyCount.value),
@@ -375,6 +378,71 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
       a.remove();
       URL.revokeObjectURL(url);
       showToast('obfuscated.luau indirildi.');
+    });
+
+
+    document.getElementById('fileLuauUpload').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        elInput.value = String(reader.result || '');
+        updateInputStats();
+        showToast(file.name + ' yüklendi.');
+        doObfuscate();
+      };
+      reader.readAsText(file);
+      e.target.value = '';
+    });
+
+    document.getElementById('btnExportProfile').addEventListener('click', () => {
+      const cfg = getObfuscateOptions();
+      const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'luau-obfuscator-profile.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Profil JSON olarak kaydedildi.');
+    });
+
+    document.getElementById('fileProfileImport').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const cfg = JSON.parse(String(reader.result || '{}'));
+          if (typeof cfg.controlFlowFlattening === 'boolean') document.getElementById('optCFF').checked = cfg.controlFlowFlattening;
+          if (typeof cfg.constantEncryption === 'boolean') document.getElementById('optConstEnc').checked = cfg.constantEncryption;
+          if (typeof cfg.antiTamper === 'boolean') document.getElementById('optAntiTamper').checked = cfg.antiTamper;
+          if (typeof cfg.antiHook === 'boolean') document.getElementById('optAntiHook').checked = cfg.antiHook;
+          if (typeof cfg.antiDump === 'boolean') document.getElementById('optAntiDump').checked = cfg.antiDump;
+          if (typeof cfg.antiSpy === 'boolean') document.getElementById('optAntiSpy').checked = cfg.antiSpy;
+          if (typeof cfg.mbaNumbers === 'boolean') document.getElementById('optMBA').checked = cfg.mbaNumbers;
+          if (typeof cfg.superoperators === 'boolean') document.getElementById('optSuperOps').checked = cfg.superoperators;
+          if (typeof cfg.junkInjection === 'boolean') document.getElementById('optJunk').checked = cfg.junkInjection;
+          if (typeof cfg.minify === 'boolean') document.getElementById('optMinify').checked = cfg.minify;
+          if (typeof cfg.doubleVmify === 'boolean') document.getElementById('optDoubleVM').checked = cfg.doubleVmify;
+          if (typeof cfg.identStyle === 'string') elIdentStyle.value = cfg.identStyle;
+          if (typeof cfg.varPrefix === 'string') elVarPrefix.value = cfg.varPrefix;
+          if (typeof cfg.varLength === 'number') elVarLength.value = cfg.varLength;
+          if (typeof cfg.fakeOpcodeCount === 'number') elFakeOpCount.value = cfg.fakeOpcodeCount;
+          if (typeof cfg.decoyPrototypes === 'number') elDecoyCount.value = cfg.decoyPrototypes;
+          if (typeof cfg.tamperMessage === 'string') elTamperMsg.value = cfg.tamperMessage;
+          if (typeof cfg.watermark === 'string') elWatermark.value = cfg.watermark;
+          updateVarPreview();
+          showToast('Profil yüklendi.');
+          doObfuscate();
+        } catch (_) {
+          showToast('Geçersiz profil JSON dosyası.');
+        }
+      };
+      reader.readAsText(file);
+      e.target.value = '';
     });
 
     if (window.lucide) lucide.createIcons();
