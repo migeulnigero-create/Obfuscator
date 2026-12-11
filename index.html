@@ -17,12 +17,13 @@
         <i data-lucide="shield-check" class="w-5 h-5"></i>
       </div>
       <div>
-        <h1 class="text-base font-semibold tracking-tight text-white">LuauVM Obfuscator v6</h1>
-        <p class="text-xs text-slate-400">Double VMify · Affine Registers · S-Box+Feistel+LCG · Stealth Anti-Tamper</p>
+        <h1 class="text-base font-semibold tracking-tight text-white">LuauVM Obfuscator v7</h1>
+        <p class="text-xs text-slate-400">Rust WASM · Polymorphic VM · MBA · Superoperators · Stealth Anti-Tamper</p>
       </div>
     </div>
 
     <div class="flex flex-wrap items-center gap-2">
+      <span id="wasmBadge" class="text-[11px] px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-300 font-medium">Worker Başlatılıyor...</span>
       <select id="presetSelect" class="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500">
         <option value="roblox_sim">Örnek 1: Roblox Karakter &amp; UI</option>
         <option value="luau_types">Örnek 2: Luau Tipler &amp; Interp</option>
@@ -215,6 +216,7 @@
   <!-- Toast -->
   <div id="toast" class="fixed bottom-4 right-4 bg-slate-800 border border-slate-700 text-slate-100 text-xs px-3.5 py-2.5 rounded-lg shadow-xl opacity-0 pointer-events-none transition-opacity duration-200"></div>
 
+  <script src="src/roblox_shim.js"></script>
   <script src="src/obfuscator_engine.js"></script>
   <script src="src/app.js"></script>
 </body>
