@@ -66,6 +66,18 @@
         <span>Anti-Dump</span>
       </label>
       <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optAntiSpy" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Anti-Spy (Key Deriv)</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optMBA" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>MBA Sayılar</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optSuperOps" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Superoperators</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
         <input id="optJunk" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
         <span>Fake Protos &amp; Opcodes</span>
       </label>
@@ -120,6 +132,17 @@
       <div class="flex items-center gap-1.5">
         <span class="text-slate-400">Watermark:</span>
         <input id="optWatermark" type="text" placeholder="ör: Protected v1" class="w-32 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500" />
+      </div>
+      <div class="flex items-center gap-1.5 ml-auto">
+        <label class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 cursor-pointer transition">
+          <span>.luau Yükle</span>
+          <input id="fileLuauUpload" type="file" accept=".lua,.luau,.txt" class="hidden" />
+        </label>
+        <button id="btnExportProfile" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition cursor-pointer">Profil Kaydet</button>
+        <label class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 cursor-pointer transition">
+          <span>Profil Yükle</span>
+          <input id="fileProfileImport" type="file" accept=".json" class="hidden" />
+        </label>
       </div>
     </div>
   </section>
