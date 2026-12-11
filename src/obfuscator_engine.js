@@ -1906,7 +1906,7 @@
       'readUp', 'writeUp', 'uArg', 'uVal',
       'exec', 'proto', 'upvals', 'R', 'args', 'narg', 'np', 'consts', 'code', 'protos', 'pc', 'top', 'openUp', 'closeUp',
       'cFrom', 'ck', 'cu', 'ins', 'op', 'a', 'b', 'c', 'i',
-      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo'
+      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerEnv', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo'
     ];
     for (const s of symList) v[s] = g();
 
@@ -1950,7 +1950,7 @@
       LOADNIL: `for ${v.i}=${v.a},${v.b} do ${v.R}[${v.i}+${v.pBias}]=nil end`,
       LOADBOOL: `${v.R}[${v.a}+${v.pBias}]=(${v.b}~=0);if ${v.c}~=0 then ${v.pc}=${v.pc}+1 end`,
       MOVE: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]`,
-      GETGLOBAL: `${v.R}[${v.a}+${v.pBias}]=${v.env}[${getConstExpr(`${v.b}+1`)}]`,
+      GETGLOBAL: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${v.R}[${v.a}+${v.pBias}]=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}]`,
       SETGLOBAL: `${v.env}[${getConstExpr(`${v.b}+1`)}]=${v.R}[${v.a}+${v.pBias}]`,
       GETUPVAL: `${v.R}[${v.a}+${v.pBias}]=${v.readUp}(${v.upvals}[${v.b}+1])`,
       SETUPVAL: `${v.writeUp}(${v.upvals}[${v.b}+1],${v.R}[${v.a}+${v.pBias}])`,
@@ -1990,7 +1990,7 @@
       TFORLOOP: `if ${v.type}(${v.R}[${v.a}+${v.pBias}])=="table" then local ${v.t3}=${v.getmetatable}(${v.R}[${v.a}+${v.pBias}]);if not(${v.t3} and ${v.t3}.__call)then ${v.R}[${v.a}+1+${v.pBias}]=${v.R}[${v.a}+${v.pBias}];${v.R}[${v.a}+${v.pBias}]=next;${v.R}[${v.a}+2+${v.pBias}]=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${v.R}[${v.a}+${v.pBias}](${v.R}[${v.a}+1+${v.pBias}],${v.R}[${v.a}+2+${v.pBias}]));` +
         `for ${v.i}=1,${v.c} do ${v.R}[${v.a}+2+${v.i}+${v.pBias}]=${v.t1}[${v.i}] end;` +
         `if ${v.R}[${v.a}+3+${v.pBias}]~=nil then ${v.R}[${v.a}+2+${v.pBias}]=${v.R}[${v.a}+3+${v.pBias}] else ${v.pc}=${v.pc}+1 end`,
-      SUPER_GETG_LOADK: `${v.R}[${v.a}+${v.pBias}]=${v.env}[${getConstExpr(`${v.b}+1`)}];${v.R}[${v.a}+1+${v.pBias}]=${getConstExpr(`${v.c}+1`)}`,
+      SUPER_GETG_LOADK: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${v.R}[${v.a}+${v.pBias}]=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}];${v.R}[${v.a}+1+${v.pBias}]=${getConstExpr(`${v.c}+1`)}`,
       SUPER_LOADK_RET: `${v.closeUp}(0);return ${getConstExpr(`${v.b}+1`)}`
     };
 
@@ -2198,7 +2198,7 @@
       : outerTrapMode === 1
         ? `(${v.outerT}[${v.outerI}]+(${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3))%256`
         : `((${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3)-${v.outerT}[${v.outerI}])%256`;
-    bodyParts.push(`end,...);if not ${v.outerOk} or ${v.outerRes}==nil then local ${v.outerT}={${outerTrapEncV8.join(',')}};local ${v.outerR}={};for ${v.outerI}=1,#${v.outerT} do ${v.outerR}[${v.outerI}]=_G[${decEsc('string')}][${decEsc('char')}](${outerTrapExpr}) end;_G[${decEsc('print')}](_G[${decEsc('table')}][${decEsc('concat')}](${v.outerR}));return end;if ${v.outerRes}==false then return end;return(_G[${decEsc('table')}][${decEsc('unpack')}]or _G[${decEsc('unpack')}])(${v.outerRes},1,${v.outerRes}.n or #${v.outerRes}) end)(...)`);
+    bodyParts.push(`end,...);local ${v.outerEnv}=(getfenv and getfenv(0))or _ENV or _G;if not ${v.outerOk} or ${v.outerRes}==nil then local ${v.outerT}={${outerTrapEncV8.join(',')}};local ${v.outerR}={};for ${v.outerI}=1,#${v.outerT} do ${v.outerR}[${v.outerI}]=${v.outerEnv}[${decEsc('string')}][${decEsc('char')}](${outerTrapExpr}) end;${v.outerEnv}[${decEsc('print')}](${v.outerEnv}[${decEsc('table')}][${decEsc('concat')}](${v.outerR}));return end;if ${v.outerRes}==false then return end;return(${v.outerEnv}[${decEsc('table')}][${decEsc('unpack')}]or ${v.outerEnv}[${decEsc('unpack')}])(${v.outerRes},1,${v.outerRes}.n or #${v.outerRes}) end)(...)`);
 
     const sep = opts.minify ? '' : '\n';
     let stage1 = bodyParts.join(sep);
