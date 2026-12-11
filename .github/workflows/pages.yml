@@ -30,6 +30,9 @@ jobs:
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
+      - name: Run Rust Core Unit Tests
+        run: cargo test --manifest-path rust-core/Cargo.toml
+
       - name: Build Rust WASM Core
         run: wasm-pack build rust-core --target web --out-dir ../pkg
 
