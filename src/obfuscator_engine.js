@@ -2009,7 +2009,7 @@
     bodyParts.push(`local ${v.opSaltVar}=${rng.nextInt(17, 99)};`);
     bodyParts.push(`local ${v.tamperFlag}=false;local ${v.trapTbl}={${trapEnc.map(x => obfNum(x)).join(',')}};local function ${v.trapFn}()local ${v.t1}={};for ${v.i}=1,#${v.trapTbl} do ${v.t1}[${v.i}]=${v.schar}(${v.bxor}(${v.trapTbl}[${v.i}],(${trapKey}+(${v.i}-1)*${trapMul})%256)) end;${v.printFn}(${v.tconcat}(${v.t1})) end;`);
 
-    if (opts.antiHook) { bodyParts.push(`if ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" or ${v.type}(${v.getmetatable})~="function" then ${v.trapFn}();return end;`); bodyParts.push(`if ${v.type}(debug)=="table" and ${v.type}(debug.getinfo)=="function" then local ${v.t1}=debug.getinfo(${v.pcallFn},"S");if ${v.t1} and ${v.t1}.what and ${v.t1}.what~="C" then ${v.trapFn}();return end end;`); }
+    if (opts.antiHook) { bodyParts.push(`if ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" or ${v.type}(${v.getmetatable})~="function" then ${v.trapFn}();return end;`); bodyParts.push(`if ${v.type}(debug)=="table" and ${v.type}(debug.getinfo)=="function" then local ${v.t1}=debug.getinfo(${v.pcallFn},"S");local ${v.t2}=debug.getinfo(${v.type},"S");if ${v.t1} and ${v.t2} and ${v.t1}.what and ${v.t2}.what and ${v.t1}.what~=${v.t2}.what then ${v.trapFn}();return end end;`); }
     // Interleaved payload + decoy chunk reconstruction
     bodyParts.push(`local ${v.chunkTbl}={${chunkPool.map(c => `"${c}"`).join(',')}};`);
     bodyParts.push(`local ${v.idxTbl}={${realIndices.map(idx => obfNum(idx)).join(',')}};`);
@@ -2116,7 +2116,10 @@
       `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${cSalt1}+${cSalt2}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
       `${v.pc}=${v.pc}+1;${dispatchCode} end end end;`);
 
-    bodyParts.push(`return ${v.exec}(${v.root},${v.env},{})(...);`);
+    // Inner VM Heartbeat Signal + pcall Execution Shield
+    const hbExpected = ((opSalt2 ^ (aSalt2 & 0xFF) ^ (vmHash & 0xFF) ^ (checksum & 0xFF)) & 0xFF);
+    bodyParts.push(`local ${v.t1}=${v.bxor}(${v.bxor}(${v.bxor}(${v.opSalt2Dyn},${v.band}(${v.aSalt2Dyn},255)),${v.band}(${v.vmChk},255)),${v.band}(${v.chk},255));if ${v.t1}~=${obfNum(hbExpected)} or ${v.type}(${v.root})~="table" or ${v.type}(${v.root}[${idxCode}])~="table" or #${v.root}[${idxCode}]==0 then ${v.trapFn}();return end;`);
+    bodyParts.push(`local ${v.execOk},${v.execRes}=${v.pcallFn}(function(...)return ${v.packFn}(${v.exec}(${v.root},${v.env},{})(...)) end,...);if not ${v.execOk} then ${v.trapFn}();return end;return ${v.unpack}(${v.execRes},1,${v.execRes}.n or #${v.execRes});`);
     bodyParts.push(`end)(...)`);
 
     const sep = opts.minify ? '' : '\n';
