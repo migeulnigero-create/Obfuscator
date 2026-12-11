@@ -1501,6 +1501,11 @@
     const lcgC = (rng.nextInt(1000, 50000) * 2) + 1;
     const streamMul = rng.nextInt(3, 37);
     const strMul = rng.nextInt(5, 29);
+    const numMul = rng.nextInt(5, 29);
+    const opQuadSalt = rng.nextInt(1, 13);
+    const aQuadSalt = rng.nextInt(1, 17);
+    const fbMul = rng.nextInt(3, 19) | 1;
+    const fbAdd = rng.nextInt(11, 241);
     const strSeedXor = rng.nextInt(17, 241);
     const chkInit = rng.nextInt(100000, 999999);
     const chkPrime = (rng.nextInt(150, 490) * 2) + 1;
@@ -1603,7 +1608,9 @@
       const buf = new ArrayBuffer(8);
       new DataView(buf).setFloat64(0, v, true);
       const u8 = new Uint8Array(buf);
-      for (let i = 0; i < 8; i++) bytes.push(u8[i]);
+      const nk = rng.nextInt(1, 254);
+      bytes.push(nk);
+      for (let i = 0; i < 8; i++) bytes.push((u8[i] ^ ((nk + i * numMul) & 0xFF)) & 0xFF);
     }
     function writeStr(s) {
       const enc = [];
@@ -1648,7 +1655,7 @@
         writeU8(u.index);
       }
       writeU32(p.code.length);
-      if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions === 'function' && p.code.length > 0) {
+      if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions_v8 === 'function' && p.code.length > 0) {
         const n = p.code.length;
         const rawOps = new Uint8Array(n);
         const rawA = new Uint32Array(n);
@@ -1661,10 +1668,10 @@
           rawB[i] = ins.b >>> 0;
           rawC[i] = ins.c >>> 0;
         }
-        const packed = opts.wasmCore.encode_proto_instructions(
+        const packed = opts.wasmCore.encode_proto_instructions_v8(
           rawOps, rawA, rawB, rawC,
-          opSalt1 >>> 0, opSalt2 >>> 0, pOpSalt >>> 0,
-          aSalt1 >>> 0, aSalt2 >>> 0,
+          opSalt1 >>> 0, opQuadSalt >>> 0, opSalt2 >>> 0, pOpSalt >>> 0,
+          aSalt1 >>> 0, aQuadSalt >>> 0, aSalt2 >>> 0,
           bSalt1 >>> 0, bSalt2 >>> 0,
           cSalt1 >>> 0, cSalt2 >>> 0
         );
@@ -1673,8 +1680,10 @@
         for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
           const ins = p.code[pc1 - 1];
           const rawOp = opMap[ins.op];
-          const maskedOp = (rawOp ^ ((pc1 * opSalt1 + opSalt2 + pOpSalt) & 0xFF)) & 0xFF;
-          const encA = ((ins.a >>> 0) + ((pc1 * aSalt1 + aSalt2) >>> 0)) >>> 0;
+          const pcMod = pc1 % 251;
+          const pcSq = pcMod * pcMod;
+          const maskedOp = (rawOp ^ ((pc1 * opSalt1 + pcSq * opQuadSalt + opSalt2 + pOpSalt) & 0xFF)) & 0xFF;
+          const encA = ((ins.a >>> 0) + ((pc1 * aSalt1 + pcSq * aQuadSalt + aSalt2) >>> 0)) >>> 0;
           const encB = ((ins.b >>> 0) + ((pc1 * bSalt1 + bSalt2) >>> 0)) >>> 0;
           const encC = ((ins.c >>> 0) + ((pc1 * cSalt1 + cSalt2) >>> 0)) >>> 0;
           writeU8(maskedOp);
@@ -1732,6 +1741,29 @@
       }
     }
 
+    // V8 Apex Round 4 (Rolling Non-Linear Byte Feedback) + Round 5 (Affine Bijective Permutation)
+    function gcdInt(a, b) { while (b !== 0) { const t = b; b = a % b; a = t; } return a; }
+    const encN = encBytes.length;
+    let permA = encN > 2 ? (rng.nextInt(3, 251) | 1) : 1;
+    if (encN > 2) {
+      let guard = 0;
+      while ((permA % encN === 0 || gcdInt(permA, encN) !== 1) && guard < 512) { permA += 2; guard++; }
+      if (gcdInt(permA, encN) !== 1) permA = 1;
+    }
+    const permB = encN > 1 ? rng.nextInt(1, encN - 1) : 0;
+    if (opts.wasmCore && typeof opts.wasmCore.apply_v8_crypto_layers === 'function') {
+      encBytes = opts.wasmCore.apply_v8_crypto_layers(encBytes, fbMul >>> 0, fbAdd >>> 0, permA >>> 0, permB >>> 0);
+    } else if (encN > 0) {
+      for (let i = 1; i < encN; i++) {
+        encBytes[i] = (encBytes[i] ^ ((encBytes[i - 1] * fbMul + fbAdd) & 0xFF)) & 0xFF;
+      }
+      const permOut = new Uint8Array(encN);
+      for (let i = 0; i < encN; i++) {
+        permOut[(i * permA + permB) % encN] = encBytes[i];
+      }
+      encBytes = permOut;
+    }
+
     const spyExpected = opts.antiSpy ? 168 : 0;
     const opSalt2Bound = (opSalt2 ^ (checksum & 0xFF) ^ spyExpected) & 0xFF;
 
@@ -1773,25 +1805,44 @@
       chunkPool.push(realChunks[i]);
     }
 
-    // Encrypt "hell nah" stealthily so it never appears in plaintext
+    // Encrypt tamper message stealthily (UTF-8 safe) so it never appears in plaintext
     const trapMsg = opts.tamperMessage;
+    const trapBytes = typeof TextEncoder !== 'undefined'
+      ? Array.from(new TextEncoder().encode(trapMsg))
+      : Array.from(trapMsg, ch => ch.charCodeAt(0) & 0xFF);
     const trapKey = rng.nextInt(17, 241);
     const trapMul = rng.nextInt(3, 19);
     const trapEnc = [];
-    for (let i = 0; i < trapMsg.length; i++) {
-      trapEnc.push((trapMsg.charCodeAt(i) ^ ((trapKey + i * trapMul) & 0xFF)) & 0xFF);
+    for (let i = 0; i < trapBytes.length; i++) {
+      trapEnc.push((trapBytes[i] ^ ((trapKey + i * trapMul) & 0xFF)) & 0xFF);
+    }
+    const outerTrapKey = rng.nextInt(19, 239);
+    const outerTrapMul = rng.nextInt(5, 23);
+    const outerTrapEnc = [];
+    for (let i = 0; i < trapBytes.length; i++) {
+      outerTrapEnc.push((trapBytes[i] + ((outerTrapKey + i * outerTrapMul) & 0xFF)) & 0xFF);
     }
 
-    // Encode invSbox as encrypted 256-char hex or base64-like string
+    // Encode invSbox + decoy fake S-Box to confuse static analysis
     let invSboxStr = '';
+    let decoySboxStr = '';
     for (let i = 0; i < 256; i++) {
       const val = (invSbox[i] ^ ((sboxMask + i * 3) & 0xFF)) & 0xFF;
       invSboxStr += val.toString(16).padStart(2, '0');
+      decoySboxStr += rng.nextInt(0, 255).toString(16).padStart(2, '0');
+    }
+    const outerTrapMode = rng.nextInt(0, 2);
+    const outerTrapEncV8 = [];
+    for (let i = 0; i < trapBytes.length; i++) {
+      const k = (outerTrapKey + i * outerTrapMul + (i * i) * 3) & 0xFF;
+      if (outerTrapMode === 0) outerTrapEncV8.push((trapBytes[i] + k) & 0xFF);
+      else if (outerTrapMode === 1) outerTrapEncV8.push((trapBytes[i] - k + 256) & 0xFF);
+      else outerTrapEncV8.push((k - trapBytes[i] + 256) & 0xFF);
     }
 
     // Compute VM self-integrity hash over alpha, sboxRaw, chunkTbl, idxTbl, and key params
     const vmMaterial = alpha + '|' + invSboxStr + '|' + chunkPool.join('|') + '|' + realIndices.join(',') +
-      '|' + [lcgA, lcgC, streamMul, feistelKey1, feistelKey2, opSalt1, aSalt1, bSalt1, cSalt1, idxOp, idxA, idxB, idxC].join(',');
+      '|' + [lcgA, lcgC, streamMul, feistelKey1, feistelKey2, fbMul, fbAdd, permA, permB, opSalt1, opQuadSalt, aSalt1, aQuadSalt, bSalt1, cSalt1, numMul, idxOp, idxA, idxB, idxC].join(',');
     let vmHash = 0x5A5A5;
     if (opts.wasmCore && typeof opts.wasmCore.compute_vm_hash === 'function') {
       const matBytes = new Uint8Array(vmMaterial.length);
@@ -1855,7 +1906,7 @@
       'readUp', 'writeUp', 'uArg', 'uVal',
       'exec', 'proto', 'upvals', 'R', 'args', 'narg', 'np', 'consts', 'code', 'protos', 'pc', 'top', 'openUp', 'closeUp',
       'cFrom', 'ck', 'cu', 'ins', 'op', 'a', 'b', 'c', 'i',
-      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias'
+      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo'
     ];
     for (const s of symList) v[s] = g();
 
@@ -1982,43 +2033,64 @@
       if (hi - lo === 1) {
         return `if ${v.op}==${obfNum(lo)} then ${opHandlers[opPerm[lo]]} else ${opHandlers[opPerm[hi]]} end`;
       }
-      const mid = (lo + hi) >> 1;
+      const span = hi - lo;
+      const quarter = Math.max(1, span >> 2);
+      const mid = rng.nextInt(lo + quarter, hi - quarter);
       return `if ${v.op}<=${obfNum(mid)} then ${buildDispatchTree(lo, mid)} else ${buildDispatchTree(mid + 1, hi)} end`;
     }
 
     const dispatchCode = buildDispatchTree(0, opPerm.length - 1);
 
-    const bitFallback = `local ${v.bitRef}=bit32;local ${v.band},${v.bxor},${v.lshift},${v.rshift};` +
-      `if ${v.bitRef} then ${v.band},${v.bxor},${v.lshift},${v.rshift}=${v.bitRef}.band,${v.bitRef}.bxor,${v.bitRef}.lshift,${v.bitRef}.rshift ` +
-      `else ` +
-      `${v.band}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 and ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}+${v.bb}==2 then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return math.floor(${v.br}) end;return ${v.br} end;` +
-      `${v.bxor}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 or ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}~=${v.bb} then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return math.floor(${v.br}) end;return ${v.br} end;` +
-      `${v.lshift}=function(${v.bx},${v.bn})return(${v.bx}*(2^${v.bn}))%4294967296 end;` +
-      `${v.rshift}=function(${v.bx},${v.bn})return math.floor((${v.bx}%4294967296)/(2^${v.bn}))end;` +
-      `end;`;
+    // Encrypted stdlib key helper (zero plaintext Lua API names inside VM!)
+    function decEsc(str) {
+      let out = '';
+      for (let i = 0; i < str.length; i++) out += '\\' + str.charCodeAt(i);
+      return '"' + out + '"';
+    }
+    const dkMul = rng.nextInt(5, 29);
+    function encApiKey(str) {
+      const k = rng.nextInt(17, 239);
+      const arr = [];
+      for (let i = 0; i < str.length; i++) arr.push((str.charCodeAt(i) + ((k + i * dkMul) & 0xFF)) & 0xFF);
+      return `${v.decKey}({${arr.join(',')}},${k})`;
+    }
 
     const bodyParts = [];
-    bodyParts.push(`return(function(...)`);
-    bodyParts.push(bitFallback);
-    bodyParts.push(`local ${v.floor}=math.floor;`);
-    bodyParts.push(`local ${v.sbyte},${v.schar},${v.ssub},${v.tconcat},${v.select},${v.type},${v.getmetatable},${v.tonumber}=string.byte,string.char,string.sub,table.concat,select,type,getmetatable,tonumber;`);
-    bodyParts.push(`local ${v.printFn},${v.pcallFn}=print,pcall;`);
-    bodyParts.push(`local ${v.unpack}=table.unpack or unpack;`);
-    bodyParts.push(`local ${v.packFn}=function(...)return{...},${v.select}("#",...)end;`);
+    bodyParts.push(`return(function(...)local ${v.outerOk},${v.outerRes}=pcall(function(...)`);
     bodyParts.push(`local ${v.env}=(getfenv and getfenv(0))or _ENV or _G;`);
+    bodyParts.push(`local ${v.schar}=${v.env}[${decEsc('string')}][${decEsc('char')}];local ${v.tconcat}=${v.env}[${decEsc('table')}][${decEsc('concat')}];`);
+    bodyParts.push(`local function ${v.decKey}(${v.dkT},${v.dkK})local ${v.dkR}={};for ${v.dkI}=1,#${v.dkT} do ${v.dkR}[${v.dkI}]=${v.schar}((${v.dkT}[${v.dkI}]-(${v.dkK}+(${v.dkI}-1)*${dkMul}))%256) end;return ${v.tconcat}(${v.dkR}) end;`);
+    bodyParts.push(`local ${v.floor}=${v.env}[${encApiKey('math')}][${encApiKey('floor')}];`);
+    bodyParts.push(`local ${v.sbyte},${v.ssub}=${v.env}[${encApiKey('string')}][${encApiKey('byte')}],${v.env}[${encApiKey('string')}][${encApiKey('sub')}];`);
+    bodyParts.push(`local ${v.select},${v.type},${v.getmetatable},${v.tonumber},${v.pairsFn}=${v.env}[${encApiKey('select')}],${v.env}[${encApiKey('type')}],${v.env}[${encApiKey('getmetatable')}],${v.env}[${encApiKey('tonumber')}],${v.env}[${encApiKey('pairs')}];`);
+    bodyParts.push(`local ${v.printFn},${v.pcallFn}=${v.env}[${encApiKey('print')}],${v.env}[${encApiKey('pcall')}];`);
+    bodyParts.push(`local ${v.unpack}=${v.env}[${encApiKey('table')}][${encApiKey('unpack')}]or ${v.env}[${encApiKey('unpack')}];`);
+    bodyParts.push(`local ${v.packFn}=function(...)return{...},${v.select}("#",...)end;`);
+    const bitFallback = `local ${v.bitRef}=${v.env}[${encApiKey('bit32')}];local ${v.band},${v.bxor},${v.lshift},${v.rshift};` +
+      `if ${v.bitRef} then ${v.band},${v.bxor},${v.lshift},${v.rshift}=${v.bitRef}[${encApiKey('band')}],${v.bitRef}[${encApiKey('bxor')}],${v.bitRef}[${encApiKey('lshift')}],${v.bitRef}[${encApiKey('rshift')}] ` +
+      `else ` +
+      `${v.band}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 and ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}+${v.bb}==2 then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return ${v.floor}(${v.br}) end;return ${v.br} end;` +
+      `${v.bxor}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 or ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}~=${v.bb} then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return ${v.floor}(${v.br}) end;return ${v.br} end;` +
+      `${v.lshift}=function(${v.bx},${v.bn})return(${v.bx}*(2^${v.bn}))%4294967296 end;` +
+      `${v.rshift}=function(${v.bx},${v.bn})return ${v.floor}((${v.bx}%4294967296)/(2^${v.bn}))end;` +
+      `end;`;
+    bodyParts.push(bitFallback);
     bodyParts.push(`local ${v.opSaltVar}=${rng.nextInt(17, 99)};`);
     bodyParts.push(`local ${v.tamperFlag}=false;local ${v.trapTbl}={${trapEnc.map(x => obfNum(x)).join(',')}};local function ${v.trapFn}()local ${v.t1}={};for ${v.i}=1,#${v.trapTbl} do ${v.t1}[${v.i}]=${v.schar}(${v.bxor}(${v.trapTbl}[${v.i}],(${trapKey}+(${v.i}-1)*${trapMul})%256)) end;${v.printFn}(${v.tconcat}(${v.t1})) end;`);
 
-    if (opts.antiHook) { bodyParts.push(`if ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" or ${v.type}(${v.getmetatable})~="function" then ${v.trapFn}();return end;`); bodyParts.push(`if ${v.type}(debug)=="table" and ${v.type}(debug.getinfo)=="function" then local ${v.t3},${v.t1}=${v.pcallFn}(debug.getinfo,${v.pcallFn},"S");local ${v.t4},${v.t2}=${v.pcallFn}(debug.getinfo,${v.type},"S");if ${v.t3} and ${v.t4} and ${v.t1} and ${v.t2} and ${v.t1}.what and ${v.t2}.what and ${v.t1}.what~=${v.t2}.what then ${v.trapFn}();return end end;`); }
+    if (opts.antiHook) {
+      bodyParts.push(`if ${v.type}(${v.pcallFn})~=${encApiKey('function')} or ${v.type}(${v.sbyte})~=${encApiKey('function')} or ${v.type}(${v.tconcat})~=${encApiKey('function')} or ${v.type}(${v.getmetatable})~=${encApiKey('function')} then ${v.trapFn}();return false end;`);
+      bodyParts.push(`local ${v.dbgTbl}=${v.env}[${encApiKey('debug')}];if ${v.type}(${v.dbgTbl})==${encApiKey('table')} then local ${v.dbgInfo}=${v.dbgTbl}[${encApiKey('getinfo')}];if ${v.type}(${v.dbgInfo})==${encApiKey('function')} then local ${v.t4},${v.chkRef}=${v.pcallFn}(${v.dbgInfo},${v.type},"S");if ${v.t4} and ${v.chkRef} and ${v.chkRef}.what then local ${v.chkFns}={${v.pcallFn},${v.sbyte},${v.schar},${v.tconcat},${v.tonumber},${v.select},${v.getmetatable}};for ${v.i}=1,#${v.chkFns} do local ${v.chkOk},${v.chkInfo}=${v.pcallFn}(${v.dbgInfo},${v.chkFns}[${v.i}],"S");if ${v.chkOk} and ${v.chkInfo} and ${v.chkInfo}.what and ${v.chkInfo}.what~=${v.chkRef}.what then ${v.trapFn}();return false end end end end end;`);
+    }
     // Interleaved payload + decoy chunk reconstruction
     bodyParts.push(`local ${v.chunkTbl}={${chunkPool.map(c => `"${c}"`).join(',')}};`);
     bodyParts.push(`local ${v.idxTbl}={${realIndices.map(idx => `${v.floor}(${obfNum(idx)})`).join(',')}};`);
     bodyParts.push(`local ${v.payloadBuf}={};for ${v.i}=1,#${v.idxTbl} do ${v.payloadBuf}[${v.i}]=${v.chunkTbl}[${v.idxTbl}[${v.i}]] end;`);
     bodyParts.push(`local ${v.payload}=${v.tconcat}(${v.payloadBuf});`);
 
-    // Decrypt inverse S-Box
-    bodyParts.push(`local ${v.sboxRaw}="${invSboxStr}";local ${v.invSboxTbl}={};for ${v.i}=0,255 do ${v.invSboxTbl}[${v.i}]=${v.bxor}(${v.tonumber}(${v.ssub}(${v.sboxRaw},${v.i}*2+1,${v.i}*2+2),16)or 0,(${sboxMask}+${v.i}*3)%256) end;`);
-    bodyParts.push(`if ${v.type}(${v.printFn})~="function" or ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" then ${v.trapFn}();return end;`);
+    // Decrypt inverse S-Box + emit realistic decoy S-Box
+    bodyParts.push(`local ${v.decoySbox}="${decoySboxStr}";local ${v.sboxRaw}="${invSboxStr}";local ${v.invSboxTbl}={};for ${v.i}=0,255 do ${v.invSboxTbl}[${v.i}]=${v.bxor}(${v.tonumber}(${v.ssub}(${v.sboxRaw},${v.i}*2+1,${v.i}*2+2),16)or 0,(${sboxMask}+${v.i}*3)%256) end;`);
+    bodyParts.push(`if ${v.type}(${v.printFn})~="function" or ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" then ${v.trapFn}();return false end;`);
 
 
     const stInit = rng.nextInt(100, 220);
@@ -2031,8 +2103,8 @@
     const stExit = rng.nextInt(931, 999);
 
     bodyParts.push(`local ${v.alpha}="${alpha}";`);
-    bodyParts.push(`local ${v.vmMat}=${v.tconcat}{${v.alpha},"|",${v.sboxRaw},"|",${v.tconcat}(${v.chunkTbl},"|"),"|",${v.tconcat}(${v.idxTbl},","),"|",${v.tconcat}({${lcgA},${lcgC},${streamMul},${feistelKey1},${feistelKey2},${opSalt1},${aSalt1},${bSalt1},${cSalt1},${idxOp},${idxA},${idxB},${idxC}},",")};`);
-    bodyParts.push(`local ${v.vmChk}=370085;for ${v.i}=1,#${v.vmMat} do ${v.vmChk}=${v.bxor}(${v.vmChk},${v.sbyte}(${v.vmMat},${v.i}));${v.vmChk}=(${v.vmChk}*${chkPrime})%1048576 end;if ${v.vmChk}~=${vmHash >>> 0} then ${v.trapFn}();return end;`);
+    bodyParts.push(`local ${v.vmMat}=${v.tconcat}{${v.alpha},"|",${v.sboxRaw},"|",${v.tconcat}(${v.chunkTbl},"|"),"|",${v.tconcat}(${v.idxTbl},","),"|",${v.tconcat}({${lcgA},${lcgC},${streamMul},${feistelKey1},${feistelKey2},${fbMul},${fbAdd},${permA},${permB},${opSalt1},${opQuadSalt},${aSalt1},${aQuadSalt},${bSalt1},${cSalt1},${numMul},${idxOp},${idxA},${idxB},${idxC}},",")};`);
+    bodyParts.push(`local ${v.vmChk}=370085;for ${v.i}=1,#${v.vmMat} do ${v.vmChk}=${v.bxor}(${v.vmChk},${v.sbyte}(${v.vmMat},${v.i}));${v.vmChk}=(${v.vmChk}*${chkPrime})%1048576 end;if ${v.vmChk}~=${vmHash >>> 0} then ${v.trapFn}();return false end;`);
     bodyParts.push(`local ${v.alphaMap}={};for ${v.i}=1,64 do ${v.alphaMap}[${v.sbyte}(${v.alpha},${v.i})]=${v.i}-1 end;`);
     bodyParts.push(`local ${v.raw}={};local ${v.pad}=${obfNum(padLen)};local ${v.state}=${stInit};local ${v.key}=${masterKey};local ${v.chk}=${chkInit & 0xFFFFF};`);
 
@@ -2043,7 +2115,8 @@
       `local ${v.cn}=${v.c1}*262144+${v.c2}*4096+${v.c3}*64+${v.c4};${v.raw}[#${v.raw}+1]=${v.band}(${v.rshift}(${v.cn},16),255);${v.raw}[#${v.raw}+1]=${v.band}(${v.rshift}(${v.cn},8),255);${v.raw}[#${v.raw}+1]=${v.band}(${v.cn},255) end;` +
       `for ${v.i}=1,${v.pad} do ${v.raw}[#${v.raw}]=nil end end;`;
 
-    const feistelBackBlock = `if not ${v.tamperFlag} then for ${v.i}=1,#${v.raw}-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}+1]+${feistelKey2})%256) end end;`;
+    const v8UnlayerBlock = `if not ${v.tamperFlag} and #${v.raw}>0 then local ${v.permTmp}={};local ${v.t6}=#${v.raw};for ${v.i}=0,${v.t6}-1 do ${v.permTmp}[${v.i}+1]=${v.raw}[((${v.i}*${permA}+${permB})%${v.t6})+1] end;${v.raw}=${v.permTmp};for ${v.i}=${v.t6},2,-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}-1]*${fbMul}+${fbAdd})%256) end end;`;
+    const feistelBackBlock = v8UnlayerBlock + `if not ${v.tamperFlag} then for ${v.i}=1,#${v.raw}-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}+1]+${feistelKey2})%256) end end;`;
     const feistelFwdBlock = `if not ${v.tamperFlag} then for ${v.i}=#${v.raw},2,-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}-1]+${feistelKey1})%256) end end;`;
     const sboxBlock = `if not ${v.tamperFlag} then for ${v.i}=1,#${v.raw} do ${v.raw}[${v.i}]=${v.invSboxTbl}[${v.raw}[${v.i}]] end end;`;
     const decryptBlock = `if not ${v.tamperFlag} then for ${v.i}=1,#${v.raw} do ${v.key}=(${v.key}*${lcgA}+${lcgC})%1048576;local ${v.cm}=${v.band}(${v.bxor}(${v.rshift}(${v.key},12),((${v.i}-1)*${streamMul})),255);` +
@@ -2059,14 +2132,14 @@
       bodyParts.push(`elseif ${v.state}==${stDecrypt} then ${decryptBlock}${v.state}=${stVerify};`);
       bodyParts.push(`elseif ${v.state}==${stVerify} then `);
       if (opts.antiTamper) {
-        bodyParts.push(`if ${v.tamperFlag} or ${v.chk}~=${checksum >>> 0} then ${v.trapFn}();return end;`);
+        bodyParts.push(`if ${v.tamperFlag} or ${v.chk}~=${checksum >>> 0} then ${v.trapFn}();return false end;`);
       }
       bodyParts.push(`${v.state}=${stExit};`);
       bodyParts.push(`else ${v.state}=${stExit} end end;`);
     } else {
       bodyParts.push(decodeBlock + feistelBackBlock + feistelFwdBlock + sboxBlock + decryptBlock);
       if (opts.antiTamper) {
-        bodyParts.push(`if ${v.tamperFlag} or ${v.chk}~=${checksum >>> 0} then ${v.trapFn}();return end;`);
+        bodyParts.push(`if ${v.tamperFlag} or ${v.chk}~=${checksum >>> 0} then ${v.trapFn}();return false end;`);
       }
     }
 
@@ -2077,7 +2150,7 @@
     bodyParts.push(`local function ${v.ru8}()local ${v.t1}=${v.raw}[${v.pos}];${v.pos}=${v.pos}+1;return ${v.t1} end;`);
     bodyParts.push(`local function ${v.ru32}()local ${v.b1},${v.b2},${v.b3},${v.b4}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}();return ${v.b1}+${v.b2}*256+${v.b3}*65536+${v.b4}*16777216.0 end;`);
     bodyParts.push(`local function ${v.unmaskI32}(${v.umVal},${v.umMask})local ${v.ru}=${v.bxor}(${v.umVal},${v.umMask});if ${v.ru}>=2147483648 then return ${v.ru}-4294967296 end;return ${v.ru} end;`);
-    bodyParts.push(`local function ${v.rf64}()local ${v.b1},${v.b2},${v.b3},${v.b4},${v.b5},${v.b6},${v.b7},${v.b8}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}();` +
+    bodyParts.push(`local function ${v.rf64}()local ${v.numK}=${v.ru8}();local ${v.b1},${v.b2},${v.b3},${v.b4},${v.b5},${v.b6},${v.b7},${v.b8}=${v.bxor}(${v.ru8}(),(${v.numK})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*2})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*3})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*4})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*5})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*6})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*7})%256);` +
       `local ${v.sign}=(${v.b8}>=128)and -1 or 1;local ${v.exp}=(${v.b8}%128)*16+${v.floor}(${v.b7}/16);` +
       `local ${v.mant}=((${v.b7}%16)*281474976710656)+(${v.b6}*1099511627776)+(${v.b5}*4294967296)+(${v.b4}*16777216.0)+(${v.b3}*65536)+(${v.b2}*256)+${v.b1};` +
       `if ${v.exp}==0 then if ${v.mant}==0 then return ${v.sign}*0 else return ${v.sign}*(${v.mant}*(2^-1074)) end elseif ${v.exp}==2047 then return(${v.mant}==0)and(${v.sign}*(1/0))or(0/0) else local ${v.fv}=${v.sign}*((1+${v.mant}/4503599627370496)*(2^(${v.exp}-1023)));if ${v.fv}%1==0 and ${v.fv}>=-2147483648 and ${v.fv}<=2147483647 then return ${v.floor}(${v.fv}) end;return ${v.fv} end end;`);
@@ -2097,7 +2170,7 @@
       `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};return ${v.p_res} end;`);
 
     // Wrap proto decoding in pcall so structural corruption prints "hell nahhhh"
-    bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then ${v.trapFn}();return end;`);
+    bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then ${v.trapFn}();return false end;`);
     if (opts.antiDump) { bodyParts.push(`${v.chunkTbl}=nil;${v.idxTbl}=nil;${v.payloadBuf}=nil;${v.payload}=nil;${v.raw}=nil;`); }
 
     bodyParts.push(`local function ${v.readUp}(${v.uArg})if ${v.uArg}[1]==1 then return ${v.uArg}[2] else return ${v.uArg}[2][${v.uArg}[3]] end end;`);
@@ -2108,19 +2181,24 @@
       `for ${v.i}=1,${v.np} do ${v.R}[${v.i}-1+${v.pBias}]=${v.select}(${v.i},...) end;` +
       `if ${v.proto}[${idxVararg}]==1 then for ${v.i}=${v.np}+1,${v.narg} do ${v.args}[${v.i}-${v.np}]=${v.select}(${v.i},...) end end;` +
       `local ${v.consts}=${v.proto}[${idxConsts}];local ${v.code}=${v.proto}[${idxCode}];local ${v.protos}=${v.proto}[${idxProtos}];local ${v.pc}=1;local ${v.top}=0;local ${v.openUp}={};` +
-      `local function ${v.closeUp}(${v.cFrom})for ${v.ck},${v.cu} in pairs(${v.openUp})do if ${v.ck}>=${v.cFrom} then ${v.cu}[1]=1;${v.cu}[2]=${v.R}[${v.cu}[3]];${v.openUp}[${v.ck}]=nil end end end;` +
-      `while ${opaqueTrue()} do local ${v.ins}=${v.code}[${v.pc}];if ${v.type}(${v.ins})~="table" then ${v.trapFn}();return end;` +
-      `local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${opSalt1}+${v.opSalt2Dyn}+${v.pSalt})%256);` +
-      `local ${v.a}=(${v.ins}[${idxA}]-(${v.pc}*${aSalt1}+${v.aSalt2Dyn}))%4294967296;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
+      `local function ${v.closeUp}(${v.cFrom})for ${v.ck},${v.cu} in ${v.pairsFn}(${v.openUp})do if ${v.ck}>=${v.cFrom} then ${v.cu}[1]=1;${v.cu}[2]=${v.R}[${v.cu}[3]];${v.openUp}[${v.ck}]=nil end end end;` +
+      `while ${opaqueTrue()} do local ${v.ins}=${v.code}[${v.pc}];if ${v.type}(${v.ins})~=${encApiKey('table')} then ${v.trapFn}();return end;` +
+      `local ${v.pcMod}=${v.pc}%251;local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${opSalt1}+${v.pcMod}*${v.pcMod}*${opQuadSalt}+${v.opSalt2Dyn}+${v.pSalt})%256);` +
+      `local ${v.a}=(${v.ins}[${idxA}]-(${v.pc}*${aSalt1}+${v.pcMod}*${v.pcMod}*${aQuadSalt}+${v.aSalt2Dyn}))%4294967296;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
       `local ${v.b}=(${v.ins}[${idxB}]-(${v.pc}*${bSalt1}+${bSalt2}))%4294967296;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
       `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${cSalt1}+${cSalt2}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
       `${v.pc}=${v.pc}+1;${dispatchCode} end end end;`);
 
     // Inner VM Heartbeat Signal + pcall Execution Shield
     const hbExpected = ((opSalt2 ^ (aSalt2 & 0xFF) ^ (vmHash & 0xFF) ^ (checksum & 0xFF)) & 0xFF);
-    bodyParts.push(`local ${v.t1}=${v.bxor}(${v.bxor}(${v.bxor}(${v.opSalt2Dyn},${v.band}(${v.aSalt2Dyn},255)),${v.band}(${v.vmChk},255)),${v.band}(${v.chk},255));if ${v.t1}~=${obfNum(hbExpected)} or ${v.type}(${v.root})~="table" or ${v.type}(${v.root}[${idxCode}])~="table" or #${v.root}[${idxCode}]==0 then ${v.trapFn}();return end;`);
-    bodyParts.push(`local ${v.execOk},${v.execRes}=${v.pcallFn}(function(...)return ${v.packFn}(${v.exec}(${v.root},${v.env},{})(...)) end,...);if not ${v.execOk} then ${v.trapFn}();return end;return ${v.unpack}(${v.execRes},1,${v.execRes}.n or #${v.execRes});`);
-    bodyParts.push(`end)(...)`);
+    bodyParts.push(`local ${v.t1}=${v.bxor}(${v.bxor}(${v.bxor}(${v.opSalt2Dyn},${v.band}(${v.aSalt2Dyn},255)),${v.band}(${v.vmChk},255)),${v.band}(${v.chk},255));if ${v.t1}~=${obfNum(hbExpected)} or ${v.type}(${v.root})~="table" or ${v.type}(${v.root}[${idxCode}])~="table" or #${v.root}[${idxCode}]==0 then ${v.trapFn}();return false end;`);
+    bodyParts.push(`local ${v.execOk},${v.execRes}=${v.pcallFn}(function(...)local ${v.t1},${v.t2}=${v.packFn}(${v.exec}(${v.root},${v.env},{})(...));${v.t1}.n=${v.t2};return ${v.t1} end,...);if not ${v.execOk} then ${v.trapFn}();return false end;return ${v.execRes};`);
+    const outerTrapExpr = outerTrapMode === 0
+      ? `(${v.outerT}[${v.outerI}]-(${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3))%256`
+      : outerTrapMode === 1
+        ? `(${v.outerT}[${v.outerI}]+(${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3))%256`
+        : `((${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3)-${v.outerT}[${v.outerI}])%256`;
+    bodyParts.push(`end,...);if not ${v.outerOk} or ${v.outerRes}==nil then local ${v.outerT}={${outerTrapEncV8.join(',')}};local ${v.outerR}={};for ${v.outerI}=1,#${v.outerT} do ${v.outerR}[${v.outerI}]=_G[${decEsc('string')}][${decEsc('char')}](${outerTrapExpr}) end;_G[${decEsc('print')}](_G[${decEsc('table')}][${decEsc('concat')}](${v.outerR}));return end;if ${v.outerRes}==false then return end;return(_G[${decEsc('table')}][${decEsc('unpack')}]or _G[${decEsc('unpack')}])(${v.outerRes},1,${v.outerRes}.n or #${v.outerRes}) end)(...)`);
 
     const sep = opts.minify ? '' : '\n';
     let stage1 = bodyParts.join(sep);
