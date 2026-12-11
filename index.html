@@ -42,39 +42,85 @@
     </div>
   </header>
 
-  <!-- Protection Settings Bar -->
-  <section class="border-b border-slate-800 bg-slate-900/40 px-4 py-2.5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
-    <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
-      <input id="optCFF" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
-      <span>Control Flow Flattening</span>
-    </label>
-    <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
-      <input id="optConstEnc" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
-      <span>Lazy String Encryption</span>
-    </label>
-    <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
-      <input id="optAntiTamper" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
-      <span>Anti-Tamper Checksum</span>
-    </label>
-    <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
-      <input id="optJunk" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
-      <span>Fake Protos &amp; Opcodes</span>
-    </label>
-    <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
-      <input id="optMinify" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
-      <span>Minify</span>
-    </label>
-    <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-amber-300 font-medium" title="VM kodunu ikinci bir VM içine derler (Prometheus Strong tarzı)">
-      <input id="optDoubleVM" type="checkbox" class="rounded border-slate-600 bg-slate-800 text-amber-500 focus:ring-amber-500" />
-      <span>Double VMify (VM²)</span>
-    </label>
-    <div class="flex items-center gap-1.5">
-      <span class="text-slate-400">İsimlendirme:</span>
-      <select id="optIdentStyle" class="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-1 focus:outline-none">
-        <option value="lIlI" selected>lIlI1 (Homoglyph)</option>
-        <option value="hex">_0xHex</option>
-        <option value="short">Kısa (_1, _2)</option>
-      </select>
+  <!-- Protection & Customization Settings Bar -->
+  <section class="border-b border-slate-800 bg-slate-900/50 px-4 py-3 space-y-2.5 text-xs">
+    <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optCFF" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Control Flow Flattening</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optConstEnc" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Lazy String Encryption</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optAntiTamper" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Anti-Tamper</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optAntiHook" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Anti-Hook</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optAntiDump" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Anti-Dump</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optJunk" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Fake Protos &amp; Opcodes</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+        <input id="optMinify" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-indigo-500" />
+        <span>Minify</span>
+      </label>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-amber-300 font-medium" title="VM kodunu ikinci bir VM içine derler (Prometheus Strong tarzı)">
+        <input id="optDoubleVM" type="checkbox" class="rounded border-slate-600 bg-slate-800 text-amber-500 focus:ring-amber-500" />
+        <span>Double VMify (VM²)</span>
+      </label>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2 pt-2 border-t border-slate-800/70">
+      <div class="flex items-center gap-1.5">
+        <span class="text-slate-400">Değişken Ön Eki:</span>
+        <input id="optVarPrefix" type="text" placeholder="ör: yazı" class="w-28 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500" />
+      </div>
+      <div class="flex items-center gap-1.5">
+        <span class="text-slate-400">Stil:</span>
+        <select id="optIdentStyle" class="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-1 focus:outline-none">
+          <option value="lIlI" selected>lIlI1 (Homoglyph)</option>
+          <option value="random">Rastgele (a9Kz)</option>
+          <option value="hex">_0xHex</option>
+          <option value="underscore">Alt Çizgi (___)</option>
+          <option value="short">Kısa (_a, _b)</option>
+        </select>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <span class="text-slate-400">Uzunluk:</span>
+        <input id="optVarLength" type="range" min="4" max="16" value="10" class="w-20 accent-indigo-500" />
+        <span id="optVarLengthVal" class="font-mono text-indigo-300 w-4">10</span>
+      </div>
+      <div class="flex items-center gap-1.5 bg-slate-800/70 border border-slate-700/80 rounded px-2 py-1">
+        <span class="text-slate-400">Önizleme:</span>
+        <code id="varPreview" class="text-emerald-300 text-[11px]">Il1lI1lIl1</code>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <span class="text-slate-400">Sahte Opcode:</span>
+        <input id="optFakeOpCount" type="range" min="0" max="32" value="32" class="w-20 accent-indigo-500" />
+        <span id="optFakeOpCountVal" class="font-mono text-slate-300 w-5">32</span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <span class="text-slate-400">Decoy Proto:</span>
+        <input id="optDecoyCount" type="range" min="0" max="6" value="3" class="w-16 accent-indigo-500" />
+        <span id="optDecoyCountVal" class="font-mono text-slate-300 w-3">3</span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <span class="text-slate-400">Tamper Mesajı:</span>
+        <input id="optTamperMsg" type="text" value="hell nah" class="w-24 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-slate-100 focus:outline-none focus:border-indigo-500" />
+      </div>
+      <div class="flex items-center gap-1.5">
+        <span class="text-slate-400">Watermark:</span>
+        <input id="optWatermark" type="text" placeholder="ör: Protected v1" class="w-32 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500" />
+      </div>
     </div>
   </section>
 
