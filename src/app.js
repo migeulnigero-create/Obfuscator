@@ -120,6 +120,8 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
     const elFakeOpCountVal = document.getElementById('optFakeOpCountVal');
     const elTamperMsg = document.getElementById('optTamperMsg');
     const elWatermark = document.getElementById('optWatermark');
+    const elPlaceIdLock = document.getElementById('optPlaceIdLock');
+    const elForensicId = document.getElementById('optForensicId');
 
     let worker = null;
     let workerBroken = false;
@@ -307,7 +309,15 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         varPrefix: elVarPrefix.value,
         varLength: Number(elVarLength.value),
         tamperMessage: elTamperMsg.value || 'hell nah',
-        watermark: elWatermark.value || ''
+        watermark: elWatermark.value || '',
+        heterogeneousVm: document.getElementById('optHeteroVM').checked,
+        rollingOpcodes: document.getElementById('optRollingOps').checked,
+        registerPermutation: document.getElementById('optRegPerm').checked,
+        stringSplitting: document.getElementById('optStrSplit').checked,
+        junkAst: document.getElementById('optJunkAst').checked,
+        antiTiming: document.getElementById('optAntiTiming').checked,
+        placeIdLock: elPlaceIdLock.value || '',
+        forensicId: elForensicId.value || ''
       };
     }
 
@@ -532,6 +542,14 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
           if (typeof cfg.decoyPrototypes === 'number') elDecoyCount.value = cfg.decoyPrototypes;
           if (typeof cfg.tamperMessage === 'string') elTamperMsg.value = cfg.tamperMessage;
           if (typeof cfg.watermark === 'string') elWatermark.value = cfg.watermark;
+          if (typeof cfg.heterogeneousVm === 'boolean') document.getElementById('optHeteroVM').checked = cfg.heterogeneousVm;
+          if (typeof cfg.rollingOpcodes === 'boolean') document.getElementById('optRollingOps').checked = cfg.rollingOpcodes;
+          if (typeof cfg.registerPermutation === 'boolean') document.getElementById('optRegPerm').checked = cfg.registerPermutation;
+          if (typeof cfg.stringSplitting === 'boolean') document.getElementById('optStrSplit').checked = cfg.stringSplitting;
+          if (typeof cfg.junkAst === 'boolean') document.getElementById('optJunkAst').checked = cfg.junkAst;
+          if (typeof cfg.antiTiming === 'boolean') document.getElementById('optAntiTiming').checked = cfg.antiTiming;
+          if (typeof cfg.placeIdLock === 'string') elPlaceIdLock.value = cfg.placeIdLock;
+          if (typeof cfg.forensicId === 'string') elForensicId.value = cfg.forensicId;
           updateVarPreview();
           showToast('Profil yüklendi.');
           doObfuscate();
@@ -546,21 +564,272 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
 
     const elTabConsole = document.getElementById('tabConsole');
     const elTabRoblox = document.getElementById('tabRoblox');
+    const elTabAttack = document.getElementById('tabAttack');
+    const elTabLeak = document.getElementById('tabLeak');
+    const elTabBundler = document.getElementById('tabBundler');
     const elRobloxPreview = document.getElementById('robloxPreview');
+    const elAttackPanel = document.getElementById('attackPanel');
+    const elLeakPanel = document.getElementById('leakPanel');
+    const elBundlerPanel = document.getElementById('bundlerPanel');
 
-    elTabConsole.addEventListener('click', () => {
-      elTabConsole.className = 'text-xs font-medium px-2.5 py-1 rounded bg-slate-800 text-white cursor-pointer';
-      elTabRoblox.className = 'text-xs font-medium px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer';
-      elRunnerOut.classList.remove('hidden');
-      elRobloxPreview.classList.add('hidden');
+    const tabPairs = [
+      [elTabConsole, elRunnerOut],
+      [elTabRoblox, elRobloxPreview],
+      [elTabAttack, elAttackPanel],
+      [elTabLeak, elLeakPanel],
+      [elTabBundler, elBundlerPanel]
+    ];
+    function activateTab(activeBtn) {
+      for (const [btn, panel] of tabPairs) {
+        if (!btn || !panel) continue;
+        if (btn === activeBtn) {
+          btn.className = 'text-xs font-medium px-2.5 py-1 rounded bg-slate-800 text-white cursor-pointer';
+          panel.classList.remove('hidden');
+        } else {
+          btn.className = 'text-xs font-medium px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer';
+          panel.classList.add('hidden');
+        }
+      }
+    }
+    for (const [btn] of tabPairs) {
+      if (btn) btn.addEventListener('click', () => activateTab(btn));
+    }
+
+    // -----------------------------------------------------------------------
+    // V9 Red-Team Live Attack Simulator (6 automated checks in browser)
+    // -----------------------------------------------------------------------
+    function runIsolatedFengari(codeStr, hookPrelude) {
+      const logs = [];
+      const prevCap = window.__luau_print_capture;
+      window.__luau_print_capture = (m) => logs.push(String(m));
+      try {
+        if (!window.__luau_prelude_fn) {
+          const prelude = `
+            local js = require "js"
+            local window = js.global
+            print = function(...)
+              local t = {}
+              local n = select("#", ...)
+              for i = 1, n do t[i] = tostring(select(i, ...)) end
+              window:__luau_print_capture(table.concat(t, "\t"))
+            end
+          ` + (window.ROBLOX_SHIM || '');
+          window.__luau_prelude_fn = fengari.load(prelude);
+          window.__luau_export_fn = fengari.load('__roblox_export_to_js()');
+        }
+        window.__luau_prelude_fn();
+        // Run inside a sandboxed restore block so hooks never pollute subsequent runs
+        const wrapped = `
+          local __orig_pcall, __orig_sb, __orig_sc, __orig_tc = pcall, string.byte, string.char, table.concat
+          local __ok, __err = pcall(function()
+            ${hookPrelude || ''}
+            local __fn = load(${JSON.stringify(codeStr)})
+            if type(__fn) == "function" then __fn() else print(${JSON.stringify(elTamperMsg.value || 'hell nah')}) end
+          end)
+          pcall, string.byte, string.char, table.concat = __orig_pcall, __orig_sb, __orig_sc, __orig_tc
+          if not __ok then error(__err) end
+        `;
+        const fn = fengari.load(wrapped);
+        fn();
+        return { ok: true, out: logs.join('\n').trim() };
+      } catch (e) {
+        return { ok: false, out: logs.join('\n').trim(), err: e && e.message ? e.message : String(e) };
+      } finally {
+        window.__luau_print_capture = prevCap;
+      }
+    }
+
+    async function runAttackSimulator() {
+      if (!elOutput.value.trim()) {
+        const ok = await doObfuscate();
+        if (!ok) return;
+      }
+      activateTab(elTabAttack);
+      const code = elOutput.value;
+      const trapMsg = (elTamperMsg.value || 'hell nah').trim();
+      const elRes = document.getElementById('attackResults');
+      const elScore = document.getElementById('attackScore');
+      elScore.textContent = 'Testler çalışıyor...';
+      elRes.innerHTML = '<div class="text-slate-400">6 canlı saldırı vektörü çalıştırılıyor...</div>';
+      await new Promise(r => setTimeout(r, 20));
+
+      const checks = [];
+
+      // 1. Static API / Plaintext Leak Scan
+      const leakyApis = ['math.', 'string.', 'table.', 'debug.', 'bit32', 'getmetatable', 'tonumber', 'loadstring', 'game', 'Workspace', 'Players', 'Instance', 'print'];
+      const foundLeaks = leakyApis.filter(a => code.includes(a));
+      checks.push({
+        name: '1. Statik API & String Taraması',
+        pass: foundLeaks.length === 0,
+        detail: foundLeaks.length === 0 ? '0 açık API/string sızıntısı' : 'Bulunan: ' + foundLeaks.join(', ')
+      });
+
+      if (typeof fengari === 'undefined') {
+        checks.push({ name: '2–6. Dinamik Fengari Testleri', pass: false, detail: 'Fengari VM yüklenemedi (internet gerekli)' });
+      } else {
+        // 2. Top-Var Tamper Attack
+        const mFirst = /\blocal\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(code);
+        const topTampered = mFirst
+          ? code.slice(0, mFirst.index + 6) + 'HACKED_VAR' + code.slice(mFirst.index + 6 + mFirst[1].length)
+          : 'local HACKED=1;' + code;
+        const rTop = runIsolatedFengari(topTampered, '');
+        checks.push({
+          name: '2. Üst Değişken Değiştirme (Top-Var Tamper)',
+          pass: rTop.ok && rTop.out === trapMsg,
+          detail: rTop.ok ? `Çıktı: "${rTop.out}" (0 hata)` : `Hata: ${rTop.err}`
+        });
+
+        // 3. pcall Hook Attack
+        const rPcall = runIsolatedFengari(code, 'local _op=pcall; pcall=function(f,...) return _op(f,...) end');
+        checks.push({
+          name: '3. pcall() Hook Saldırısı',
+          pass: rPcall.ok && rPcall.out === trapMsg,
+          detail: rPcall.ok ? `Çıktı: "${rPcall.out}"` : `Hata: ${rPcall.err}`
+        });
+
+        // 4. string.byte Hook Attack
+        const rSbyte = runIsolatedFengari(code, 'local _ob=string.byte; string.byte=function(...) return _ob(...) end');
+        checks.push({
+          name: '4. string.byte() Hook Saldırısı',
+          pass: rSbyte.ok && rSbyte.out === trapMsg,
+          detail: rSbyte.ok ? `Çıktı: "${rSbyte.out}"` : `Hata: ${rSbyte.err}`
+        });
+
+        // 5. table.concat Hook Attack
+        const rTcat = runIsolatedFengari(code, 'local _oc=table.concat; table.concat=function(...) return _oc(...) end');
+        checks.push({
+          name: '5. table.concat() Hook Saldırısı',
+          pass: rTcat.ok && rTcat.out === trapMsg,
+          detail: rTcat.ok ? `Çıktı: "${rTcat.out}"` : `Hata: ${rTcat.err}`
+        });
+
+        // 6. Bytecode / S-Box Corruption Attack
+        const hexM = /"([0-9a-fA-F]{512})"/.exec(code);
+        const corruptCode = hexM
+          ? code.slice(0, hexM.index + 1) + (hexM[1][0] === '0' ? '1' : '0') + hexM[1].slice(1) + code.slice(hexM.index + 1 + 512)
+          : code.replace(/"([^"]{20,})"/, '"CORRUPTED_PAYLOAD_DATA"');
+        const rCorrupt = runIsolatedFengari(corruptCode, '');
+        checks.push({
+          name: '6. S-Box / Bytecode Bozma Saldırısı',
+          pass: rCorrupt.ok && rCorrupt.out === trapMsg,
+          detail: rCorrupt.ok ? `Çıktı: "${rCorrupt.out}"` : `Hata: ${rCorrupt.err}`
+        });
+      }
+
+      const passCount = checks.filter(c => c.pass).length;
+      elScore.textContent = `${passCount}/${checks.length} Saldırı Engellendi`;
+      elScore.className = passCount === checks.length
+        ? 'text-xs font-semibold px-2.5 py-0.5 rounded bg-emerald-900/70 text-emerald-300 border border-emerald-500/40'
+        : 'text-xs font-semibold px-2.5 py-0.5 rounded bg-amber-900/70 text-amber-300 border border-amber-500/40';
+
+      elRes.innerHTML = checks.map(c => `
+        <div class="flex items-center justify-between gap-2 bg-slate-900 border ${c.pass ? 'border-emerald-500/30' : 'border-rose-500/40'} rounded-lg px-3 py-2">
+          <div>
+            <div class="font-medium text-slate-200">${escapeHtml(c.name)}</div>
+            <div class="text-[11px] text-slate-400 mono">${escapeHtml(c.detail)}</div>
+          </div>
+          <span class="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded ${c.pass ? 'bg-emerald-900/60 text-emerald-300' : 'bg-rose-900/60 text-rose-300'}">${c.pass ? 'ENGELLENDİ' : 'RİSK'}</span>
+        </div>
+      `).join('');
+    }
+    const btnAttackSim = document.getElementById('btnAttackSim');
+    if (btnAttackSim) btnAttackSim.addEventListener('click', runAttackSimulator);
+
+    // -----------------------------------------------------------------------
+    // V9 Forensic Leak Detector
+    // -----------------------------------------------------------------------
+    const btnScanLeak = document.getElementById('btnScanLeak');
+    const btnScanCurrent = document.getElementById('btnScanCurrent');
+    const elLeakInput = document.getElementById('leakInput');
+    const elLeakResult = document.getElementById('leakResult');
+
+    function doLeakScan(targetCode) {
+      if (!window.LuauObfuscator || typeof window.LuauObfuscator.extractForensicId !== 'function') {
+        elLeakResult.textContent = 'İz çözücü motoru yüklenemedi.';
+        return;
+      }
+      const res = window.LuauObfuscator.extractForensicId(targetCode || '');
+      if (res.found) {
+        elLeakResult.innerHTML = `<span class="text-emerald-300 font-semibold">Görünmez Forensic İz Bulundu:</span> <code class="px-2 py-0.5 rounded bg-emerald-950 border border-emerald-500/40 text-emerald-200">${escapeHtml(res.forensicId)}</code>`;
+      } else {
+        elLeakResult.innerHTML = `<span class="text-amber-300">Bu kodda gömülü bir Forensic ID bulunamadı (Forensic ID girilmeden derlenmiş olabilir).</span>`;
+      }
+    }
+    if (btnScanLeak) btnScanLeak.addEventListener('click', () => doLeakScan(elLeakInput.value));
+    if (btnScanCurrent) btnScanCurrent.addEventListener('click', () => {
+      elLeakInput.value = elOutput.value;
+      doLeakScan(elOutput.value);
     });
 
-    elTabRoblox.addEventListener('click', () => {
-      elTabRoblox.className = 'text-xs font-medium px-2.5 py-1 rounded bg-slate-800 text-white cursor-pointer';
-      elTabConsole.className = 'text-xs font-medium px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer';
-      elRunnerOut.classList.add('hidden');
-      elRobloxPreview.classList.remove('hidden');
+    // -----------------------------------------------------------------------
+    // V9 Multi-File Luau Bundler
+    // -----------------------------------------------------------------------
+    const bundlerFiles = [
+      { name: 'config.luau', code: 'return { version = "V9 Sovereign", bonus = 25 }' },
+      { name: 'main.luau', code: 'local cfg = require("config")\nprint("Paket çalıştı:", cfg.version, "Bonus:", cfg.bonus)' }
+    ];
+    const elBundlerList = document.getElementById('bundlerList');
+    const elBundlerEntry = document.getElementById('bundlerEntry');
+
+    function renderBundler() {
+      if (!elBundlerList || !elBundlerEntry) return;
+      elBundlerEntry.innerHTML = bundlerFiles.map((m, idx) => `<option value="${escapeHtml(m.name)}" ${idx === bundlerFiles.length - 1 ? 'selected' : ''}>${escapeHtml(m.name)}</option>`).join('');
+      elBundlerList.innerHTML = bundlerFiles.map((m, idx) => `
+        <div class="bg-slate-900 border border-slate-800 rounded-lg p-2 space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <input data-bidx="${idx}" class="b-name bg-slate-800 border border-slate-700 rounded px-2 py-0.5 text-xs text-sky-300 mono w-40" value="${escapeHtml(m.name)}" />
+            <button data-bdel="${idx}" type="button" class="text-[11px] text-rose-400 hover:text-rose-300 px-1.5 py-0.5 rounded hover:bg-slate-800 cursor-pointer">Sil</button>
+          </div>
+          <textarea data-bcode="${idx}" rows="3" spellcheck="false" class="b-code mono w-full bg-slate-950/80 border border-slate-800 rounded p-1.5 text-[11px] text-slate-200 focus:outline-none">${escapeHtml(m.code)}</textarea>
+        </div>
+      `).join('');
+      elBundlerList.querySelectorAll('.b-name').forEach(inp => {
+        inp.addEventListener('input', () => {
+          bundlerFiles[Number(inp.dataset.bidx)].name = inp.value;
+          elBundlerEntry.innerHTML = bundlerFiles.map(m => `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)}</option>`).join('');
+        });
+      });
+      elBundlerList.querySelectorAll('.b-code').forEach(ta => {
+        ta.addEventListener('input', () => { bundlerFiles[Number(ta.dataset.bcode)].code = ta.value; });
+      });
+      elBundlerList.querySelectorAll('[data-bdel]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          bundlerFiles.splice(Number(btn.dataset.bdel), 1);
+          renderBundler();
+        });
+      });
+    }
+    const btnAddMod = document.getElementById('btnAddMod');
+    if (btnAddMod) btnAddMod.addEventListener('click', () => {
+      bundlerFiles.push({ name: `module_${bundlerFiles.length + 1}.luau`, code: 'return {}' });
+      renderBundler();
     });
+    const fileMultiUpload = document.getElementById('fileMultiUpload');
+    if (fileMultiUpload) fileMultiUpload.addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      Promise.all(files.map(f => new Promise(res => {
+        const r = new FileReader();
+        r.onload = () => res({ name: f.name, code: String(r.result || '') });
+        r.readAsText(f);
+      }))).then(loaded => {
+        loaded.forEach(item => bundlerFiles.push(item));
+        renderBundler();
+        showToast(`${loaded.length} modül eklendi.`);
+      });
+      e.target.value = '';
+    });
+    const btnBundleApply = document.getElementById('btnBundleApply');
+    if (btnBundleApply) btnBundleApply.addEventListener('click', () => {
+      if (!bundlerFiles.length) { showToast('En az 1 modül ekleyin.'); return; }
+      const entry = elBundlerEntry.value || bundlerFiles[0].name;
+      const bundledCode = window.LuauObfuscator.bundleModules(bundlerFiles, entry);
+      elInput.value = bundledCode;
+      updateInputStats();
+      showToast(`${bundlerFiles.length} modül paketlendi ve kaynak editöre aktarıldı.`);
+      doObfuscate();
+    });
+    renderBundler();
 
     if (window.lucide) lucide.createIcons();
     elInput.value = PRESETS.roblox_sim;
