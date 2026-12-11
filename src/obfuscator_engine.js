@@ -1991,8 +1991,8 @@
     const bitFallback = `local ${v.bitRef}=bit32;local ${v.band},${v.bxor},${v.lshift},${v.rshift};` +
       `if ${v.bitRef} then ${v.band},${v.bxor},${v.lshift},${v.rshift}=${v.bitRef}.band,${v.bitRef}.bxor,${v.bitRef}.lshift,${v.bitRef}.rshift ` +
       `else ` +
-      `${v.band}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0,1;${v.bx}=${v.bx}%4294967296;${v.by}=${v.by}%4294967296;while ${v.bx}>0 and ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}+${v.bb}==2 then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2 end;return ${v.br} end;` +
-      `${v.bxor}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0,1;${v.bx}=${v.bx}%4294967296;${v.by}=${v.by}%4294967296;while ${v.bx}>0 or ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}~=${v.bb} then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2 end;return ${v.br} end;` +
+      `${v.band}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 and ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}+${v.bb}==2 then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return math.floor(${v.br}) end;return ${v.br} end;` +
+      `${v.bxor}=function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 or ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}~=${v.bb} then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return math.floor(${v.br}) end;return ${v.br} end;` +
       `${v.lshift}=function(${v.bx},${v.bn})return(${v.bx}*(2^${v.bn}))%4294967296 end;` +
       `${v.rshift}=function(${v.bx},${v.bn})return math.floor((${v.bx}%4294967296)/(2^${v.bn}))end;` +
       `end;`;
@@ -2009,10 +2009,10 @@
     bodyParts.push(`local ${v.opSaltVar}=${rng.nextInt(17, 99)};`);
     bodyParts.push(`local ${v.tamperFlag}=false;local ${v.trapTbl}={${trapEnc.map(x => obfNum(x)).join(',')}};local function ${v.trapFn}()local ${v.t1}={};for ${v.i}=1,#${v.trapTbl} do ${v.t1}[${v.i}]=${v.schar}(${v.bxor}(${v.trapTbl}[${v.i}],(${trapKey}+(${v.i}-1)*${trapMul})%256)) end;${v.printFn}(${v.tconcat}(${v.t1})) end;`);
 
-    if (opts.antiHook) { bodyParts.push(`if ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" or ${v.type}(${v.getmetatable})~="function" then ${v.trapFn}();return end;`); bodyParts.push(`if ${v.type}(debug)=="table" and ${v.type}(debug.getinfo)=="function" then local ${v.t1}=debug.getinfo(${v.pcallFn},"S");local ${v.t2}=debug.getinfo(${v.type},"S");if ${v.t1} and ${v.t2} and ${v.t1}.what and ${v.t2}.what and ${v.t1}.what~=${v.t2}.what then ${v.trapFn}();return end end;`); }
+    if (opts.antiHook) { bodyParts.push(`if ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" or ${v.type}(${v.getmetatable})~="function" then ${v.trapFn}();return end;`); bodyParts.push(`if ${v.type}(debug)=="table" and ${v.type}(debug.getinfo)=="function" then local ${v.t3},${v.t1}=${v.pcallFn}(debug.getinfo,${v.pcallFn},"S");local ${v.t4},${v.t2}=${v.pcallFn}(debug.getinfo,${v.type},"S");if ${v.t3} and ${v.t4} and ${v.t1} and ${v.t2} and ${v.t1}.what and ${v.t2}.what and ${v.t1}.what~=${v.t2}.what then ${v.trapFn}();return end end;`); }
     // Interleaved payload + decoy chunk reconstruction
     bodyParts.push(`local ${v.chunkTbl}={${chunkPool.map(c => `"${c}"`).join(',')}};`);
-    bodyParts.push(`local ${v.idxTbl}={${realIndices.map(idx => obfNum(idx)).join(',')}};`);
+    bodyParts.push(`local ${v.idxTbl}={${realIndices.map(idx => `${v.floor}(${obfNum(idx)})`).join(',')}};`);
     bodyParts.push(`local ${v.payloadBuf}={};for ${v.i}=1,#${v.idxTbl} do ${v.payloadBuf}[${v.i}]=${v.chunkTbl}[${v.idxTbl}[${v.i}]] end;`);
     bodyParts.push(`local ${v.payload}=${v.tconcat}(${v.payloadBuf});`);
 
@@ -2075,11 +2075,11 @@
 
     bodyParts.push(`local ${v.pos}=1;`);
     bodyParts.push(`local function ${v.ru8}()local ${v.t1}=${v.raw}[${v.pos}];${v.pos}=${v.pos}+1;return ${v.t1} end;`);
-    bodyParts.push(`local function ${v.ru32}()local ${v.b1},${v.b2},${v.b3},${v.b4}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}();return ${v.b1}+${v.b2}*256+${v.b3}*65536+${v.b4}*16777216 end;`);
+    bodyParts.push(`local function ${v.ru32}()local ${v.b1},${v.b2},${v.b3},${v.b4}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}();return ${v.b1}+${v.b2}*256+${v.b3}*65536+${v.b4}*16777216.0 end;`);
     bodyParts.push(`local function ${v.unmaskI32}(${v.umVal},${v.umMask})local ${v.ru}=${v.bxor}(${v.umVal},${v.umMask});if ${v.ru}>=2147483648 then return ${v.ru}-4294967296 end;return ${v.ru} end;`);
     bodyParts.push(`local function ${v.rf64}()local ${v.b1},${v.b2},${v.b3},${v.b4},${v.b5},${v.b6},${v.b7},${v.b8}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}();` +
       `local ${v.sign}=(${v.b8}>=128)and -1 or 1;local ${v.exp}=(${v.b8}%128)*16+${v.floor}(${v.b7}/16);` +
-      `local ${v.mant}=((${v.b7}%16)*281474976710656)+(${v.b6}*1099511627776)+(${v.b5}*4294967296)+(${v.b4}*16777216)+(${v.b3}*65536)+(${v.b2}*256)+${v.b1};` +
+      `local ${v.mant}=((${v.b7}%16)*281474976710656)+(${v.b6}*1099511627776)+(${v.b5}*4294967296)+(${v.b4}*16777216.0)+(${v.b3}*65536)+(${v.b2}*256)+${v.b1};` +
       `if ${v.exp}==0 then if ${v.mant}==0 then return ${v.sign}*0 else return ${v.sign}*(${v.mant}*(2^-1074)) end elseif ${v.exp}==2047 then return(${v.mant}==0)and(${v.sign}*(1/0))or(0/0) else local ${v.fv}=${v.sign}*((1+${v.mant}/4503599627370496)*(2^(${v.exp}-1023)));if ${v.fv}%1==0 and ${v.fv}>=-2147483648 and ${v.fv}<=2147483647 then return ${v.floor}(${v.fv}) end;return ${v.fv} end end;`);
 
     if (opts.constantEncryption) {
