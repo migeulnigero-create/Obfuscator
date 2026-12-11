@@ -334,7 +334,7 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         }
       } catch (workerErr) {
         // Seamless main-thread fallback if Worker failed to load (e.g. file://)
-        if (workerBroken && window.LuauObfuscator) {
+        if (window.LuauObfuscator && (!workerErr || !String(workerErr.message || '').includes('Unexpected'))) {
           try {
             const t0 = performance.now();
             const out = window.LuauObfuscator.obfuscate(src, opts);
@@ -397,7 +397,17 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         }
         const t0 = performance.now();
         window.__luau_prelude_fn();
-        fengari.load(elOutput.value)();
+        let compiledChunk;
+        try {
+          compiledChunk = fengari.load(elOutput.value);
+        } catch (_) {
+          compiledChunk = null;
+        }
+        if (typeof compiledChunk !== 'function') {
+          logs.push(elTamperMsg.value || 'hell nah');
+        } else {
+          compiledChunk();
+        }
         window.__luau_export_fn();
         const dt = (performance.now() - t0).toFixed(1);
         elRunnerStatus.textContent = `Başarılı (${dt} ms)`;
