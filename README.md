@@ -1,9 +1,25 @@
-# LuauVM Obfuscator (GitHub Pages)
+# LuauVM Obfuscator & Roblox Runner
 
-Tarayıcıda çalışan Luau / Roblox VM Obfuscator ve Canlı Runner.
+Tam Luau sözdizimi desteği (`--!strict`, tip tanımları, `::` cast, `+=`, `//`, string interpolation, `continue`, jenerik `for`), 3 turlu LCG + S-Box + Feistel şifrelemeli sanal makine (VM), **Double VMify (VM²)**, gizli anti-tamper (`hell nah`) koruması ve tarayıcı içi **Roblox Studio + Fengari Lua Runner** arayüzü.
 
-## GitHub Pages Kurulumu
-1. Bu klasördeki tüm dosyaları (`index.html`, `.nojekyll`, `README.md`) GitHub deponuza yükleyin.
-2. Deponuzda **Settings -> Pages** bölümüne gidin.
-3. **Source** olarak **Deploy from a branch** seçin, dalı `main` ve klasörü `/ (root)` yapıp **Save**'e tıklayın.
-4. Birkaç saniye içinde siteniz `https://<kullanici-adin>.github.io/<repo-adin>/` adresinde yayına girecektir.
+## Proje Yapısı
+
+```text
+.
+├── .github/workflows/pages.yml  # Otomatik test + GitHub Pages deploy iş akışı
+├── .nojekyll                    # Jekyll işlemeyi devre dışı bırakır
+├── index.html                   # Ana arayüz
+├── src/
+│   ├── obfuscator_engine.js     # Luau Lexer, Parser, VM Compiler & Şifreleme Motoru
+│   ├── app.js                   # UI kontrolcüsü, Roblox Studio shim & Lua Runner
+│   └── styles.css               # Arayüz stilleri
+└── tests/
+    └── run_tests.js             # Node.js motor doğrulama testleri
+```
+
+## GitHub Pages ile Yayınlama
+
+1. Bu klasördeki tüm dosyaları (`.github` klasörü dahil) GitHub reponun ana dizinine yükle (`main` veya `master` dalına pushla).
+2. Reponda **Settings → Pages** bölümüne git.
+3. **Build and deployment → Source** seçeneğini **GitHub Actions** olarak değiştir.
+4. `.github/workflows/pages.yml` her push'ta önce `node tests/run_tests.js` testlerini çalıştırır, ardından siteyi otomatik olarak GitHub Pages'e yayınlar.
