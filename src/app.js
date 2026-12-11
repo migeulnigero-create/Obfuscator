@@ -97,19 +97,18 @@ end
 print("Genelleştirilmiş iterasyon toplamı:", sum)`
     };
 
-    const elInput = document.getElementById('luauInput');
-    const elOutput = document.getElementById('luauOutput');
+    const elInput = document.getElementById('inputCode');
+    const elOutput = document.getElementById('outputCode');
     const elPreset = document.getElementById('presetSelect');
     const elInputStats = document.getElementById('inputStats');
     const elOutputStats = document.getElementById('outputStats');
     const elRunnerOut = document.getElementById('runnerOutput');
     const elRunnerStatus = document.getElementById('runnerStatus');
-    const elCharCard = document.getElementById('robloxCharCard');
-    const elUiTree = document.getElementById('robloxUiTree');
+    const elCharCard = document.getElementById('charStats');
+    const elUiTree = document.getElementById('uiTree');
     const elToast = document.getElementById('toast');
     const elWasmBadge = document.getElementById('wasmBadge');
 
-    // Customization controls
     const elVarPrefix = document.getElementById('optVarPrefix');
     const elIdentStyle = document.getElementById('optIdentStyle');
     const elVarLength = document.getElementById('optVarLength');
@@ -123,31 +122,57 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
     const elWatermark = document.getElementById('optWatermark');
 
     let worker = null;
+    let workerBroken = false;
     let reqSeq = 0;
     const pending = new Map();
 
-    function ensureWorker() {
-      if (worker) return worker;
-      worker = new Worker('src/worker.js');
-      worker.onmessage = function (e) {
-        const msg = e.data || {};
-        if (msg.id && pending.has(msg.id)) {
-          const { resolve } = pending.get(msg.id);
-          pending.delete(msg.id);
-          resolve(msg);
-        }
-      };
-      worker.onerror = function (err) {
-        showToast('Worker hatası: ' + (err.message || 'Bilinmeyen hata'));
-      };
-      return worker;
+    function rejectAllPending(reason) {
+      for (const [id, item] of pending.entries()) {
+        pending.delete(id);
+        item.reject(new Error(reason));
+      }
     }
 
-    function callWorker(type, payload = {}) {
+    function ensureWorker() {
+      if (workerBroken || typeof Worker === 'undefined') return null;
+      if (worker) return worker;
+      try {
+        worker = new Worker('src/worker.js');
+        worker.onmessage = function (e) {
+          const msg = e.data || {};
+          if (msg.id && pending.has(msg.id)) {
+            const item = pending.get(msg.id);
+            pending.delete(msg.id);
+            item.resolve(msg);
+          }
+        };
+        worker.onerror = function (err) {
+          workerBroken = true;
+          worker = null;
+          rejectAllPending(err && err.message ? err.message : 'Worker yüklenemedi');
+        };
+        return worker;
+      } catch (_) {
+        workerBroken = true;
+        return null;
+      }
+    }
+
+    function callWorker(type, payload = {}, timeoutMs = 15000) {
       const w = ensureWorker();
+      if (!w) return Promise.reject(new Error('Worker kullanılamıyor'));
       const id = ++reqSeq;
-      return new Promise((resolve) => {
-        pending.set(id, { resolve });
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (pending.has(id)) {
+            pending.delete(id);
+            reject(new Error('Worker zaman aşımı'));
+          }
+        }, timeoutMs);
+        pending.set(id, {
+          resolve: (val) => { clearTimeout(timer); resolve(val); },
+          reject: (err) => { clearTimeout(timer); reject(err); }
+        });
         w.postMessage(Object.assign({ id, type }, payload));
       });
     }
@@ -188,7 +213,12 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
       elVarPreview.textContent = (pfx ? pfx + '_' : '') + sample;
     }
 
-    function renderRobloxSnapshot(snap) {
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function renderRobloxSnapshot() {
+      const snap = window.__roblox_last_snapshot;
       if (!snap) return;
       const ch = snap.char;
       if (ch) {
@@ -203,12 +233,13 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
       }
 
       const items = snap.ui || [];
-      if (items.length === 0) {
+      if (!items || items.length === 0) {
         elUiTree.innerHTML = '<div class="text-slate-500 italic">Henüz PlayerGui / CoreGui elemanı oluşturulmadı.</div>';
         return;
       }
       elUiTree.innerHTML = '';
-      for (const item of items) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
         const row = document.createElement('div');
         row.style.marginLeft = (item.depth * 10) + 'px';
         if (item.className === 'TextButton') {
@@ -218,13 +249,19 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
           btn.style.backgroundColor = item.bg || '#4f46e5';
           btn.style.color = item.tc || '#ffffff';
           btn.textContent = item.text || item.name;
-          btn.addEventListener('click', async () => {
-            const res = await callWorker('click', { buttonId: item.id });
-            if (res.type === 'click_ok') {
-              if (res.logs && res.logs.length > 0) {
-                elRunnerOut.textContent += (elRunnerOut.textContent ? '\n' : '') + res.logs.join('\n');
+          btn.addEventListener('click', () => {
+            const fn = window.__roblox_click_map && window.__roblox_click_map[item.id];
+            if (typeof fn === 'function') {
+              try {
+                fn();
+                if (window.__luau_export_fn) window.__luau_export_fn();
+                if (window.__luau_logs_ref && window.__luau_logs_ref.length) {
+                  elRunnerOut.textContent = window.__luau_logs_ref.join('\n');
+                }
+                renderRobloxSnapshot();
+              } catch (err) {
+                elRunnerOut.textContent += '\nButon Hatası: ' + (err && err.message ? err.message : String(err));
               }
-              renderRobloxSnapshot(res.snapshot);
             }
           });
           row.appendChild(btn);
@@ -243,10 +280,6 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         }
         elUiTree.appendChild(row);
       }
-    }
-
-    function escapeHtml(s) {
-      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     }
 
     function updateInputStats() {
@@ -285,20 +318,41 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         return false;
       }
       elOutputStats.textContent = 'Şifreleniyor...';
-      const res = await callWorker('obfuscate', { source: src, options: getObfuscateOptions() });
-      if (res.type === 'obfuscate_ok') {
-        elOutput.value = res.output;
-        const ratio = src.length > 0 ? (res.output.length / src.length).toFixed(1) : '0';
-        const engineTag = res.wasmReady ? 'Rust WASM' : 'JS Worker';
-        elOutputStats.textContent = `${res.output.length.toLocaleString()} karakter (${ratio}x) · ${res.dt} ms · ${engineTag}`;
-        showToast('Obfuscation tamamlandı.');
-        return true;
-      } else {
+      const opts = getObfuscateOptions();
+
+      try {
+        const res = await callWorker('obfuscate', { source: src, options: opts });
+        if (res.type === 'obfuscate_ok') {
+          elOutput.value = res.output;
+          const ratio = src.length > 0 ? (res.output.length / src.length).toFixed(1) : '0';
+          const engineTag = res.wasmReady ? 'Rust WASM' : 'JS Worker';
+          elOutputStats.textContent = `${res.output.length.toLocaleString()} karakter (${ratio}x) · ${res.dt} ms · ${engineTag}`;
+          showToast('Obfuscation tamamlandı.');
+          return true;
+        } else {
+          throw new Error(res.error || 'Sözdizimi hatası');
+        }
+      } catch (workerErr) {
+        // Seamless main-thread fallback if Worker failed to load (e.g. file://)
+        if (workerBroken && window.LuauObfuscator) {
+          try {
+            const t0 = performance.now();
+            const out = window.LuauObfuscator.obfuscate(src, opts);
+            const dt = (performance.now() - t0).toFixed(1);
+            elOutput.value = out;
+            const ratio = src.length > 0 ? (out.length / src.length).toFixed(1) : '0';
+            elOutputStats.textContent = `${out.length.toLocaleString()} karakter (${ratio}x) · ${dt} ms · Doğrudan JS`;
+            showToast('Obfuscation tamamlandı.');
+            return true;
+          } catch (directErr) {
+            workerErr = directErr;
+          }
+        }
         elOutput.value = '';
         elOutputStats.textContent = 'Hata';
         elRunnerStatus.textContent = 'Derleme Hatası';
         elRunnerStatus.className = 'text-[11px] px-2 py-0.5 rounded bg-rose-900/60 text-rose-300';
-        elRunnerOut.textContent = 'Lexer/Parser Hatası: ' + (res.error || 'Bilinmeyen hata');
+        elRunnerOut.textContent = 'Lexer/Parser Hatası: ' + (workerErr && workerErr.message ? workerErr.message : String(workerErr));
         showToast('Sözdizimi hatası!');
         return false;
       }
@@ -309,19 +363,51 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         const ok = await doObfuscate();
         if (!ok) return;
       }
+      if (typeof fengari === 'undefined') {
+        elRunnerStatus.textContent = 'VM Yüklenemedi';
+        elRunnerStatus.className = 'text-[11px] px-2 py-0.5 rounded bg-amber-900/60 text-amber-300';
+        elRunnerOut.textContent = 'Fengari Lua VM yüklenemedi (internet bağlantısı gerekli).';
+        return;
+      }
       elRunnerStatus.textContent = 'Çalıştırılıyor...';
       elRunnerStatus.className = 'text-[11px] px-2 py-0.5 rounded bg-indigo-900/60 text-indigo-300';
-      const res = await callWorker('run', { code: elOutput.value });
-      if (res.type === 'run_ok') {
-        elRunnerStatus.textContent = `Başarılı (${res.dt} ms · Worker)`;
+
+      // Yield 1 frame so UI updates smoothly before Lua execution
+      await new Promise(r => setTimeout(r, 16));
+
+      const logs = [];
+      window.__luau_logs_ref = logs;
+      window.__luau_print_capture = function (msg) {
+        logs.push(msg);
+      };
+      try {
+        if (!window.__luau_prelude_fn) {
+          const prelude = `
+            local js = require "js"
+            local window = js.global
+            print = function(...)
+              local t = {}
+              local n = select("#", ...)
+              for i = 1, n do t[i] = tostring(select(i, ...)) end
+              window:__luau_print_capture(table.concat(t, "\t"))
+            end
+          ` + (window.ROBLOX_SHIM || '');
+          window.__luau_prelude_fn = fengari.load(prelude);
+          window.__luau_export_fn = fengari.load('__roblox_export_to_js()');
+        }
+        const t0 = performance.now();
+        window.__luau_prelude_fn();
+        fengari.load(elOutput.value)();
+        window.__luau_export_fn();
+        const dt = (performance.now() - t0).toFixed(1);
+        elRunnerStatus.textContent = `Başarılı (${dt} ms)`;
         elRunnerStatus.className = 'text-[11px] px-2 py-0.5 rounded bg-emerald-900/60 text-emerald-300';
-        elRunnerOut.textContent = res.logs && res.logs.length > 0 ? res.logs.join('\n') : '(Çıktı yok — kod hatasız tamamlandı)';
-        renderRobloxSnapshot(res.snapshot);
-      } else {
+        elRunnerOut.textContent = logs.length > 0 ? logs.join('\n') : '(Çıktı yok — kod hatasız tamamlandı)';
+        renderRobloxSnapshot();
+      } catch (err) {
         elRunnerStatus.textContent = 'Çalışma Zamanı Hatası';
         elRunnerStatus.className = 'text-[11px] px-2 py-0.5 rounded bg-rose-900/60 text-rose-300';
-        const prevLogs = res.logs && res.logs.length ? res.logs.join('\n') + '\n\n' : '';
-        elRunnerOut.textContent = prevLogs + 'Hata: ' + (res.error || 'Bilinmeyen hata');
+        elRunnerOut.textContent = (logs.length ? logs.join('\n') + '\n\n' : '') + 'Hata: ' + (err && err.message ? err.message : String(err));
       }
     }
 
@@ -379,7 +465,6 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
       URL.revokeObjectURL(url);
       showToast('obfuscated.luau indirildi.');
     });
-
 
     document.getElementById('fileLuauUpload').addEventListener('change', (e) => {
       const file = e.target.files && e.target.files[0];
@@ -445,6 +530,25 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
       e.target.value = '';
     });
 
+
+    const elTabConsole = document.getElementById('tabConsole');
+    const elTabRoblox = document.getElementById('tabRoblox');
+    const elRobloxPreview = document.getElementById('robloxPreview');
+
+    elTabConsole.addEventListener('click', () => {
+      elTabConsole.className = 'text-xs font-medium px-2.5 py-1 rounded bg-slate-800 text-white cursor-pointer';
+      elTabRoblox.className = 'text-xs font-medium px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer';
+      elRunnerOut.classList.remove('hidden');
+      elRobloxPreview.classList.add('hidden');
+    });
+
+    elTabRoblox.addEventListener('click', () => {
+      elTabRoblox.className = 'text-xs font-medium px-2.5 py-1 rounded bg-slate-800 text-white cursor-pointer';
+      elTabConsole.className = 'text-xs font-medium px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer';
+      elRunnerOut.classList.add('hidden');
+      elRobloxPreview.classList.remove('hidden');
+    });
+
     if (window.lucide) lucide.createIcons();
     elInput.value = PRESETS.roblox_sim;
     updateInputStats();
@@ -455,8 +559,12 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
         elWasmBadge.textContent = 'Rust WASM + Worker Aktif';
         elWasmBadge.className = 'text-[11px] px-2.5 py-1 rounded-full bg-orange-950/70 border border-orange-500/40 text-orange-300 font-medium';
       } else {
-        elWasmBadge.textContent = 'Web Worker Aktif (JS Fallback)';
+        elWasmBadge.textContent = 'Web Worker Aktif';
       }
+      doObfuscate();
+    }).catch(() => {
+      workerBroken = true;
+      elWasmBadge.textContent = 'Doğrudan JS Modu';
       doObfuscate();
     });
   })();
