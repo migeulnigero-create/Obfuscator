@@ -433,6 +433,9 @@ print("Genelleştirilmiş iterasyon toplamı:", sum)`
     });
 
     elInput.addEventListener('input', updateInputStats);
+    elOutput.addEventListener('input', () => {
+      elOutputStats.textContent = `${elOutput.value.length.toLocaleString()} karakter · Düzenlendi (Anti-Tamper Testi)`;
+    });
     document.getElementById('btnObfuscate').addEventListener('click', doObfuscate);
     document.getElementById('btnRunObf').addEventListener('click', runInFengari);
 
