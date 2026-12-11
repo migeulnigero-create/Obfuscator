@@ -187,6 +187,55 @@ pub fn encode_proto_instructions_v8(
 }
 
 #[wasm_bindgen]
+pub fn encode_proto_instructions_v9(
+    raw_ops: &[u8],
+    raw_a: &[u32],
+    raw_b: &[u32],
+    raw_c: &[u32],
+    roll_arr: &[u8],
+    op_salt1: u32,
+    op_quad_salt: u32,
+    op_salt2: u32,
+    proto_op_salt: u32,
+    a_salt1: u32,
+    a_quad_salt: u32,
+    a_salt2: u32,
+    b_salt1: u32,
+    b_salt2: u32,
+    c_salt1: u32,
+    c_salt2: u32,
+) -> Vec<u8> {
+    let n = raw_ops.len();
+    let mut out = Vec::with_capacity(n * 13);
+    for idx in 0..n {
+        let pc1 = (idx + 1) as u32;
+        let pc_mod = pc1 % 251;
+        let pc_sq = pc_mod.wrapping_mul(pc_mod);
+        let r_val = if idx < roll_arr.len() { roll_arr[idx] as u32 } else { 0 };
+        let mask = (pc1.wrapping_mul(op_salt1)
+            .wrapping_add(pc_sq.wrapping_mul(op_quad_salt))
+            .wrapping_add(op_salt2)
+            .wrapping_add(proto_op_salt)
+            .wrapping_add(r_val))
+            & 0xFF;
+        let masked_op = raw_ops[idx] ^ (mask as u8);
+        let enc_a = raw_a[idx].wrapping_add(
+            pc1.wrapping_mul(a_salt1)
+                .wrapping_add(pc_sq.wrapping_mul(a_quad_salt))
+                .wrapping_add(a_salt2),
+        );
+        let enc_b = raw_b[idx].wrapping_add(pc1.wrapping_mul(b_salt1).wrapping_add(b_salt2));
+        let enc_c = raw_c[idx].wrapping_add(pc1.wrapping_mul(c_salt1).wrapping_add(c_salt2));
+
+        out.push(masked_op);
+        out.extend_from_slice(&enc_a.to_le_bytes());
+        out.extend_from_slice(&enc_b.to_le_bytes());
+        out.extend_from_slice(&enc_c.to_le_bytes());
+    }
+    out
+}
+
+#[wasm_bindgen]
 pub fn shuffle_u8_array(input: &[u8], seed: u32) -> Vec<u8> {
     let mut arr = input.to_vec();
     let mut s = if seed == 0 { 0x9E3779B9 } else { seed };
@@ -264,5 +313,14 @@ mod tests {
             7, 5, 13, 29, 11, 3, 1000, 13, 2000, 17, 3000,
         );
         assert_eq!(enc_v8.len(), 26);
+        let enc_v9 = encode_proto_instructions_v9(
+            &[1, 2],
+            &[10, 20],
+            &[30, 40],
+            &[50, 60],
+            &[77, 133],
+            7, 5, 13, 29, 11, 3, 1000, 13, 2000, 17, 3000,
+        );
+        assert_eq!(enc_v9.len(), 26);
     }
 }
