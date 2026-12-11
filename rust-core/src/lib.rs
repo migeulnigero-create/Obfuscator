@@ -65,3 +65,97 @@ pub fn base64_encode_custom(bytes: &[u8], alpha: &[u8]) -> String {
     }
     out
 }
+
+#[wasm_bindgen]
+pub fn compute_vm_hash(material: &[u8], init: u32, prime: u32) -> u32 {
+    let mut h = init & 0xFFFFF;
+    for &b in material {
+        h = (h ^ (b as u32)) & 0xFFFFF;
+        h = h.wrapping_mul(prime) & 0xFFFFF;
+    }
+    h
+}
+
+#[wasm_bindgen]
+pub fn encode_proto_instructions(
+    raw_ops: &[u8],
+    raw_a: &[u32],
+    raw_b: &[u32],
+    raw_c: &[u32],
+    op_salt1: u32,
+    op_salt2: u32,
+    proto_op_salt: u32,
+    a_salt1: u32,
+    a_salt2: u32,
+    b_salt1: u32,
+    b_salt2: u32,
+    c_salt1: u32,
+    c_salt2: u32,
+) -> Vec<u8> {
+    let count = raw_ops.len();
+    let mut out = Vec::with_capacity(count * 13);
+    for idx in 0..count {
+        let pc1 = (idx as u32) + 1;
+        let mask = (pc1.wrapping_mul(op_salt1).wrapping_add(op_salt2).wrapping_add(proto_op_salt)) & 0xFF;
+        let masked_op = raw_ops[idx] ^ (mask as u8);
+        let enc_a = raw_a[idx].wrapping_add(pc1.wrapping_mul(a_salt1).wrapping_add(a_salt2));
+        let enc_b = raw_b[idx].wrapping_add(pc1.wrapping_mul(b_salt1).wrapping_add(b_salt2));
+        let enc_c = raw_c[idx].wrapping_add(pc1.wrapping_mul(c_salt1).wrapping_add(c_salt2));
+
+        out.push(masked_op);
+        out.extend_from_slice(&enc_a.to_le_bytes());
+        out.extend_from_slice(&enc_b.to_le_bytes());
+        out.extend_from_slice(&enc_c.to_le_bytes());
+    }
+    out
+}
+
+#[wasm_bindgen]
+pub fn shuffle_u8_array(input: &[u8], seed: u32) -> Vec<u8> {
+    let mut arr = input.to_vec();
+    let mut s = if seed == 0 { 0x9E3779B9 } else { seed };
+    let mut i = arr.len();
+    while i > 1 {
+        i -= 1;
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        let j = (s as usize) % (i + 1);
+        arr.swap(i, j);
+    }
+    arr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_encrypt_and_checksum() {
+        let sbox: Vec<u8> = (0u8..=255u8).collect();
+        let data = vec![10, 20, 30, 40, 50];
+        let res = encrypt_vm_payload(&data, &sbox, 12345, 401, 2001, 7, 19, 23, 55555, 307);
+        assert_eq!(res.len(), data.len() + 4);
+    }
+
+    #[test]
+    fn test_base64_custom() {
+        let alpha = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_~";
+        let encoded = base64_encode_custom(b"abc", alpha);
+        assert_eq!(encoded.len(), 4);
+    }
+
+    #[test]
+    fn test_vm_hash_and_encode_instructions() {
+        let h = compute_vm_hash(b"hello_vm", 123456, 311);
+        assert!(h <= 0xFFFFF);
+        let enc = encode_proto_instructions(
+            &[1, 2],
+            &[10, 20],
+            &[30, 40],
+            &[50, 60],
+            7, 13, 29, 11, 1000, 13, 2000, 17, 3000,
+        );
+        assert_eq!(enc.len(), 26);
+    }
+}
