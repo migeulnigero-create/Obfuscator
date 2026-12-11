@@ -16,7 +16,10 @@ async function ensureWasm() {
     await mod.default();
     wasmCore = {
       encrypt_vm_payload: mod.encrypt_vm_payload,
-      base64_encode_custom: mod.base64_encode_custom
+      base64_encode_custom: mod.base64_encode_custom,
+      compute_vm_hash: mod.compute_vm_hash,
+      encode_proto_instructions: mod.encode_proto_instructions,
+      shuffle_u8_array: mod.shuffle_u8_array
     };
   } catch (_) {
     wasmCore = null;
