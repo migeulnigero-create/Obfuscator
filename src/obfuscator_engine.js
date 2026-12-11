@@ -753,7 +753,8 @@
     'UNM', 'NOT', 'LEN',
     'JMP', 'EQ', 'LT', 'LE', 'TEST',
     'CALL', 'RETURN', 'CLOSURE', 'VARARG',
-    'FORPREP', 'FORLOOP', 'TFORLOOP'
+    'FORPREP', 'FORLOOP', 'TFORLOOP',
+    'SUPER_GETG_LOADK', 'SUPER_LOADK_RET'
   ];
 
   const FAKE_OPS = Array.from({ length: 32 }, (_, i) => 'FAKE' + i);
@@ -1463,6 +1464,9 @@
       antiTamper: options.antiTamper !== false,
       antiHook: options.antiHook !== false,
       antiDump: options.antiDump !== false,
+      antiSpy: options.antiSpy !== false,
+      mbaNumbers: options.mbaNumbers !== false,
+      superoperators: options.superoperators !== false,
       junkInjection: options.junkInjection !== false,
       fakeOpcodeCount: options.fakeOpcodeCount !== undefined ? Math.max(0, Math.min(32, Number(options.fakeOpcodeCount))) : 32,
       decoyPrototypes: options.decoyPrototypes !== undefined ? Math.max(0, Math.min(6, Number(options.decoyPrototypes))) : 3,
@@ -1520,10 +1524,74 @@
     const tagPool = rng.shuffle([19, 47, 83, 137, 173, 211, 239]);
     const tagNil = tagPool[0], tagNum = tagPool[1], tagStr = tagPool[2];
 
-    const regBias = rng.nextInt(41, 317);
-    const pOrder = rng.shuffle([1, 2, 3, 4, 5, 6, 7]);
+    const pOrder = rng.shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     const idxParams = pOrder[0], idxVararg = pOrder[1], idxStack = pOrder[2];
     const idxConsts = pOrder[3], idxUpvals = pOrder[4], idxCode = pOrder[5], idxProtos = pOrder[6];
+    const idxPSalt = pOrder[7], idxPBias = pOrder[8];
+
+    // Jump-safe peephole pass for Superoperators
+    function fuseSuperoperators(p) {
+      for (const cp of p.protos) fuseSuperoperators(cp);
+      const code = p.code;
+      if (!code || code.length < 2) return;
+
+      const protectedPcs = new Set();
+      for (let i = 0; i < code.length; i++) {
+        const ins = code[i];
+        if (ins.op === 'JMP' || ins.op === 'FORPREP' || ins.op === 'FORLOOP') {
+          protectedPcs.add(i + 1 + ins.b);
+        } else if (ins.op === 'EQ' || ins.op === 'LT' || ins.op === 'LE' || ins.op === 'TEST' || ins.op === 'TFORLOOP') {
+          protectedPcs.add(i + 1);
+          protectedPcs.add(i + 2);
+        } else if (ins.op === 'LOADBOOL' && ins.c !== 0) {
+          protectedPcs.add(i + 1);
+          protectedPcs.add(i + 2);
+        }
+      }
+
+      const newCode = [];
+      const oldToNew = new Array(code.length + 1);
+      let i = 0;
+      while (i < code.length) {
+        oldToNew[i] = newCode.length;
+        if (i + 1 < code.length && !protectedPcs.has(i + 1)) {
+          const cur = code[i];
+          const nxt = code[i + 1];
+          if (cur.op === 'GETGLOBAL' && nxt.op === 'LOADK' && nxt.a === cur.a + 1) {
+            newCode.push({ op: 'SUPER_GETG_LOADK', a: cur.a, b: cur.b, c: nxt.b });
+            oldToNew[i + 1] = newCode.length - 1;
+            i += 2;
+            continue;
+          }
+          if (cur.op === 'LOADK' && nxt.op === 'RETURN' && nxt.a === cur.a && nxt.b === 2) {
+            newCode.push({ op: 'SUPER_LOADK_RET', a: cur.a, b: cur.b, c: 0 });
+            oldToNew[i + 1] = newCode.length - 1;
+            i += 2;
+            continue;
+          }
+        }
+        newCode.push(code[i]);
+        i++;
+      }
+      oldToNew[code.length] = newCode.length;
+
+      if (newCode.length !== code.length) {
+        for (let oldIdx = 0; oldIdx < code.length; oldIdx++) {
+          const ins = code[oldIdx];
+          if (ins.op === 'JMP' || ins.op === 'FORPREP' || ins.op === 'FORLOOP') {
+            const newIdx = oldToNew[oldIdx];
+            const oldTarget = oldIdx + 1 + ins.b;
+            const newTarget = oldTarget >= 0 && oldTarget <= code.length ? oldToNew[oldTarget] : newCode.length;
+            newCode[newIdx] = { op: ins.op, a: ins.a, b: newTarget - (newIdx + 1), c: ins.c };
+          }
+        }
+        p.code = newCode;
+      }
+    }
+
+    if (opts.superoperators) {
+      fuseSuperoperators(rootProto);
+    }
 
     const bytes = [];
     function writeU8(v) { bytes.push(v & 0xFF); }
@@ -1555,9 +1623,13 @@
     }
 
     function serializeProto(p) {
+      const pOpSalt = rng.nextInt(13, 241);
+      const pRegBias = rng.nextInt(31, 499);
       writeU8(p.params);
       writeU8(p.isVararg);
       writeU8(p.maxStack);
+      writeU8(pOpSalt);
+      writeU32(pRegBias);
       writeU32(p.consts.length);
       for (const c of p.consts) {
         if (typeof c === 'number') {
@@ -1576,17 +1648,40 @@
         writeU8(u.index);
       }
       writeU32(p.code.length);
-      for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
-        const ins = p.code[pc1 - 1];
-        const rawOp = opMap[ins.op];
-        const maskedOp = (rawOp ^ ((pc1 * opSalt1 + opSalt2) & 0xFF)) & 0xFF;
-        const encA = ((ins.a >>> 0) + ((pc1 * aSalt1 + aSalt2) >>> 0)) >>> 0;
-        const encB = ((ins.b >>> 0) + ((pc1 * bSalt1 + bSalt2) >>> 0)) >>> 0;
-        const encC = ((ins.c >>> 0) + ((pc1 * cSalt1 + cSalt2) >>> 0)) >>> 0;
-        writeU8(maskedOp);
-        writeU32(encA);
-        writeU32(encB);
-        writeU32(encC);
+      if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions === 'function' && p.code.length > 0) {
+        const n = p.code.length;
+        const rawOps = new Uint8Array(n);
+        const rawA = new Uint32Array(n);
+        const rawB = new Uint32Array(n);
+        const rawC = new Uint32Array(n);
+        for (let i = 0; i < n; i++) {
+          const ins = p.code[i];
+          rawOps[i] = opMap[ins.op];
+          rawA[i] = ins.a >>> 0;
+          rawB[i] = ins.b >>> 0;
+          rawC[i] = ins.c >>> 0;
+        }
+        const packed = opts.wasmCore.encode_proto_instructions(
+          rawOps, rawA, rawB, rawC,
+          opSalt1 >>> 0, opSalt2 >>> 0, pOpSalt >>> 0,
+          aSalt1 >>> 0, aSalt2 >>> 0,
+          bSalt1 >>> 0, bSalt2 >>> 0,
+          cSalt1 >>> 0, cSalt2 >>> 0
+        );
+        for (let i = 0; i < packed.length; i++) bytes.push(packed[i]);
+      } else {
+        for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
+          const ins = p.code[pc1 - 1];
+          const rawOp = opMap[ins.op];
+          const maskedOp = (rawOp ^ ((pc1 * opSalt1 + opSalt2 + pOpSalt) & 0xFF)) & 0xFF;
+          const encA = ((ins.a >>> 0) + ((pc1 * aSalt1 + aSalt2) >>> 0)) >>> 0;
+          const encB = ((ins.b >>> 0) + ((pc1 * bSalt1 + bSalt2) >>> 0)) >>> 0;
+          const encC = ((ins.c >>> 0) + ((pc1 * cSalt1 + cSalt2) >>> 0)) >>> 0;
+          writeU8(maskedOp);
+          writeU32(encA);
+          writeU32(encB);
+          writeU32(encC);
+        }
       }
       writeU32(p.protos.length);
       for (const cp of p.protos) serializeProto(cp);
@@ -1637,7 +1732,8 @@
       }
     }
 
-    const opSalt2Bound = (opSalt2 ^ (checksum & 0xFF)) & 0xFF;
+    const spyExpected = opts.antiSpy ? 168 : 0;
+    const opSalt2Bound = (opSalt2 ^ (checksum & 0xFF) ^ spyExpected) & 0xFF;
 
     const baseChars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_~'.split('');
     const alpha = rng.shuffle(baseChars).join('');
@@ -1697,9 +1793,15 @@
     const vmMaterial = alpha + '|' + invSboxStr + '|' + chunkPool.join('|') + '|' + realIndices.join(',') +
       '|' + [lcgA, lcgC, streamMul, feistelKey1, feistelKey2, opSalt1, aSalt1, bSalt1, cSalt1, idxOp, idxA, idxB, idxC].join(',');
     let vmHash = 0x5A5A5;
-    for (let i = 0; i < vmMaterial.length; i++) {
-      vmHash = (vmHash ^ vmMaterial.charCodeAt(i)) & 0xFFFFF;
-      vmHash = (vmHash * chkPrime) & 0xFFFFF;
+    if (opts.wasmCore && typeof opts.wasmCore.compute_vm_hash === 'function') {
+      const matBytes = new Uint8Array(vmMaterial.length);
+      for (let i = 0; i < vmMaterial.length; i++) matBytes[i] = vmMaterial.charCodeAt(i) & 0xFF;
+      vmHash = opts.wasmCore.compute_vm_hash(matBytes, 0x5A5A5, chkPrime >>> 0) >>> 0;
+    } else {
+      for (let i = 0; i < vmMaterial.length; i++) {
+        vmHash = (vmHash ^ vmMaterial.charCodeAt(i)) & 0xFFFFF;
+        vmHash = (vmHash * chkPrime) & 0xFFFFF;
+      }
     }
 
     const aSalt2Bound = (aSalt2 ^ (vmHash & 0xFFFF)) >>> 0;
@@ -1753,12 +1855,12 @@
       'readUp', 'writeUp', 'uArg', 'uVal',
       'exec', 'proto', 'upvals', 'R', 'args', 'narg', 'np', 'consts', 'code', 'protos', 'pc', 'top', 'openUp', 'closeUp',
       'cFrom', 'ck', 'cu', 'ins', 'op', 'a', 'b', 'c', 'i',
-      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask'
+      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias'
     ];
     for (const s of symList) v[s] = g();
 
     function obfNum(num) {
-      const style = rng.nextInt(0, 2);
+      const style = rng.nextInt(0, opts.mbaNumbers ? 4 : 2);
       if (style === 0) {
         const k1 = rng.nextInt(23, 991);
         const k2 = rng.nextInt(11, 499);
@@ -1766,6 +1868,13 @@
       } else if (style === 1 && num >= 0 && num < 65535) {
         const k = rng.nextInt(100, 4095);
         return `${v.bxor}(${num ^ k},${k})`;
+      } else if (style === 3 && num >= 0 && num < 65535) {
+        const k = rng.nextInt(37, 4091);
+        return `(${v.bxor}(${num},${k})+2*${v.band}(${num},${k})-${k})`;
+      } else if (style === 4 && num >= 0 && num < 65535) {
+        const k1 = rng.nextInt(17, 1021);
+        const k2 = rng.nextInt(13, 509);
+        return `(${v.bxor}(${num + k2},${k1})+2*${v.band}(${num + k2},${k1})-${k1 + k2})`;
       } else {
         const k = rng.nextInt(19, 997);
         return `(${num - k}+${k})`;
@@ -1786,85 +1895,87 @@
       : `${v.consts}[${idxExpr}]`;
 
     const opHandlers = {
-      LOADK: `${v.R}[${v.a}+${regBias}]=${getConstExpr(`${v.b}+1`)}`,
-      LOADNIL: `for ${v.i}=${v.a},${v.b} do ${v.R}[${v.i}+${regBias}]=nil end`,
-      LOADBOOL: `${v.R}[${v.a}+${regBias}]=(${v.b}~=0);if ${v.c}~=0 then ${v.pc}=${v.pc}+1 end`,
-      MOVE: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}]`,
-      GETGLOBAL: `${v.R}[${v.a}+${regBias}]=${v.env}[${getConstExpr(`${v.b}+1`)}]`,
-      SETGLOBAL: `${v.env}[${getConstExpr(`${v.b}+1`)}]=${v.R}[${v.a}+${regBias}]`,
-      GETUPVAL: `${v.R}[${v.a}+${regBias}]=${v.readUp}(${v.upvals}[${v.b}+1])`,
-      SETUPVAL: `${v.writeUp}(${v.upvals}[${v.b}+1],${v.R}[${v.a}+${regBias}])`,
+      LOADK: `${v.R}[${v.a}+${v.pBias}]=${getConstExpr(`${v.b}+1`)}`,
+      LOADNIL: `for ${v.i}=${v.a},${v.b} do ${v.R}[${v.i}+${v.pBias}]=nil end`,
+      LOADBOOL: `${v.R}[${v.a}+${v.pBias}]=(${v.b}~=0);if ${v.c}~=0 then ${v.pc}=${v.pc}+1 end`,
+      MOVE: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]`,
+      GETGLOBAL: `${v.R}[${v.a}+${v.pBias}]=${v.env}[${getConstExpr(`${v.b}+1`)}]`,
+      SETGLOBAL: `${v.env}[${getConstExpr(`${v.b}+1`)}]=${v.R}[${v.a}+${v.pBias}]`,
+      GETUPVAL: `${v.R}[${v.a}+${v.pBias}]=${v.readUp}(${v.upvals}[${v.b}+1])`,
+      SETUPVAL: `${v.writeUp}(${v.upvals}[${v.b}+1],${v.R}[${v.a}+${v.pBias}])`,
       CLOSE: `${v.closeUp}(${v.a})`,
-      NEWTABLE: `${v.R}[${v.a}+${regBias}]={}`,
-      GETTABLE: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}][${v.R}[${v.c}+${regBias}]]`,
-      SETTABLE: `${v.R}[${v.a}+${regBias}][${v.R}[${v.b}+${regBias}]]=${v.R}[${v.c}+${regBias}]`,
-      SETLIST: `local ${v.t1}=${v.R}[${v.a}+${regBias}];local ${v.t2}=${v.b}==0 and(${v.top}-${v.a})or ${v.b};for ${v.i}=1,${v.t2} do ${v.t1}[${v.c}+${v.i}]=${v.R}[${v.a}+${v.i}+${regBias}] end`,
-      SELF: `${v.R}[${v.a}+1+${regBias}]=${v.R}[${v.b}+${regBias}];${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}][${v.R}[${v.c}+${regBias}]]`,
-      ADD: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}]+${v.R}[${v.c}+${regBias}]`,
-      SUB: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}]-${v.R}[${v.c}+${regBias}]`,
-      MUL: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}]*${v.R}[${v.c}+${regBias}]`,
-      DIV: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}]/${v.R}[${v.c}+${regBias}]`,
-      IDIV: `${v.R}[${v.a}+${regBias}]=${v.floor}(${v.R}[${v.b}+${regBias}]/${v.R}[${v.c}+${regBias}])`,
-      MOD: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}]%${v.R}[${v.c}+${regBias}]`,
-      POW: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}]^${v.R}[${v.c}+${regBias}]`,
-      CONCAT: `local ${v.t1}={};for ${v.i}=${v.b},${v.c} do ${v.t1}[#${v.t1}+1]=${v.R}[${v.i}+${regBias}] end;${v.R}[${v.a}+${regBias}]=${v.tconcat}(${v.t1})`,
-      UNM: `${v.R}[${v.a}+${regBias}]=-${v.R}[${v.b}+${regBias}]`,
-      NOT: `${v.R}[${v.a}+${regBias}]=not ${v.R}[${v.b}+${regBias}]`,
-      LEN: `${v.R}[${v.a}+${regBias}]=#${v.R}[${v.b}+${regBias}]`,
+      NEWTABLE: `${v.R}[${v.a}+${v.pBias}]={}`,
+      GETTABLE: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}][${v.R}[${v.c}+${v.pBias}]]`,
+      SETTABLE: `${v.R}[${v.a}+${v.pBias}][${v.R}[${v.b}+${v.pBias}]]=${v.R}[${v.c}+${v.pBias}]`,
+      SETLIST: `local ${v.t1}=${v.R}[${v.a}+${v.pBias}];local ${v.t2}=${v.b}==0 and(${v.top}-${v.a})or ${v.b};for ${v.i}=1,${v.t2} do ${v.t1}[${v.c}+${v.i}]=${v.R}[${v.a}+${v.i}+${v.pBias}] end`,
+      SELF: `${v.R}[${v.a}+1+${v.pBias}]=${v.R}[${v.b}+${v.pBias}];${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}][${v.R}[${v.c}+${v.pBias}]]`,
+      ADD: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]+${v.R}[${v.c}+${v.pBias}]`,
+      SUB: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]-${v.R}[${v.c}+${v.pBias}]`,
+      MUL: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]*${v.R}[${v.c}+${v.pBias}]`,
+      DIV: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]/${v.R}[${v.c}+${v.pBias}]`,
+      IDIV: `${v.R}[${v.a}+${v.pBias}]=${v.floor}(${v.R}[${v.b}+${v.pBias}]/${v.R}[${v.c}+${v.pBias}])`,
+      MOD: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]%${v.R}[${v.c}+${v.pBias}]`,
+      POW: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]^${v.R}[${v.c}+${v.pBias}]`,
+      CONCAT: `local ${v.t1}={};for ${v.i}=${v.b},${v.c} do ${v.t1}[#${v.t1}+1]=${v.R}[${v.i}+${v.pBias}] end;${v.R}[${v.a}+${v.pBias}]=${v.tconcat}(${v.t1})`,
+      UNM: `${v.R}[${v.a}+${v.pBias}]=-${v.R}[${v.b}+${v.pBias}]`,
+      NOT: `${v.R}[${v.a}+${v.pBias}]=not ${v.R}[${v.b}+${v.pBias}]`,
+      LEN: `${v.R}[${v.a}+${v.pBias}]=#${v.R}[${v.b}+${v.pBias}]`,
       JMP: `${v.pc}=${v.pc}+${v.b}`,
-      EQ: `if((${v.R}[${v.b}+${regBias}]==${v.R}[${v.c}+${regBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
-      LT: `if((${v.R}[${v.b}+${regBias}]<${v.R}[${v.c}+${regBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
-      LE: `if((${v.R}[${v.b}+${regBias}]<=${v.R}[${v.c}+${regBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
-      TEST: `if(not ${v.R}[${v.a}+${regBias}])==(${v.c}~=0)then ${v.pc}=${v.pc}+1 end`,
-      CALL: `local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);local ${v.t2},${v.t3}=${v.packFn}(${v.R}[${v.a}+${regBias}](${v.unpack}(${v.R},${v.a}+1+${regBias},${v.a}+${v.t1}+${regBias})));` +
-        `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${v.R}[${v.a}+${v.i}-1+${regBias}]=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 ` +
-        `else for ${v.i}=1,${v.c}-1 do ${v.R}[${v.a}+${v.i}-1+${regBias}]=${v.t2}[${v.i}] end end`,
-      RETURN: `${v.closeUp}(0);if ${v.b}==0 then return ${v.unpack}(${v.R},${v.a}+${regBias},${v.top}+${regBias}) elseif ${v.b}==1 then return else return ${v.unpack}(${v.R},${v.a}+${regBias},${v.a}+${v.b}-2+${regBias}) end`,
+      EQ: `if((${v.R}[${v.b}+${v.pBias}]==${v.R}[${v.c}+${v.pBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      LT: `if((${v.R}[${v.b}+${v.pBias}]<${v.R}[${v.c}+${v.pBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      LE: `if((${v.R}[${v.b}+${v.pBias}]<=${v.R}[${v.c}+${v.pBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      TEST: `if(not ${v.R}[${v.a}+${v.pBias}])==(${v.c}~=0)then ${v.pc}=${v.pc}+1 end`,
+      CALL: `local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);local ${v.t2},${v.t3}=${v.packFn}(${v.R}[${v.a}+${v.pBias}](${v.unpack}(${v.R},${v.a}+1+${v.pBias},${v.a}+${v.t1}+${v.pBias})));` +
+        `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${v.R}[${v.a}+${v.i}-1+${v.pBias}]=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 ` +
+        `else for ${v.i}=1,${v.c}-1 do ${v.R}[${v.a}+${v.i}-1+${v.pBias}]=${v.t2}[${v.i}] end end`,
+      RETURN: `${v.closeUp}(0);if ${v.b}==0 then return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.top}+${v.pBias}) elseif ${v.b}==1 then return else return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.a}+${v.b}-2+${v.pBias}) end`,
       CLOSURE: `local ${v.t1}=${v.protos}[${v.b}+1];local ${v.t2}={};for ${v.i}=1,#${v.t1}[${idxUpvals}] do local ${v.t3}=${v.t1}[${idxUpvals}][${v.i}];` +
-        `if ${v.t3}[1]==1 then local ${v.t4}=${v.t3}[2];local ${v.t5}=${v.openUp}[${v.t4}];if not ${v.t5} then ${v.t5}={0,${v.R},${v.t4}+${regBias}};${v.openUp}[${v.t4}]=${v.t5} end;${v.t2}[${v.i}]=${v.t5} ` +
-        `else ${v.t2}[${v.i}]=${v.upvals}[${v.t3}[2]+1] end end;${v.R}[${v.a}+${regBias}]=${v.exec}(${v.t1},${v.env},${v.t2})`,
-      VARARG: `local ${v.t1}=${v.b}==0 and #${v.args} or(${v.b}-1);for ${v.i}=1,${v.t1} do ${v.R}[${v.a}+${v.i}-1+${regBias}]=${v.args}[${v.i}] end;if ${v.b}==0 then ${v.top}=${v.a}+${v.t1}-1 end`,
-      FORPREP: `${v.R}[${v.a}+${regBias}]=${v.R}[${v.a}+${regBias}]-${v.R}[${v.a}+2+${regBias}];${v.pc}=${v.pc}+${v.b}`,
-      FORLOOP: `local ${v.t1}=${v.R}[${v.a}+2+${regBias}];local ${v.t2}=${v.R}[${v.a}+${regBias}]+${v.t1};${v.R}[${v.a}+${regBias}]=${v.t2};local ${v.t3}=${v.R}[${v.a}+1+${regBias}];` +
-        `if(${v.t1}>0 and ${v.t2}<=${v.t3})or(${v.t1}<=0 and ${v.t2}>=${v.t3})then ${v.pc}=${v.pc}+${v.b};${v.R}[${v.a}+3+${regBias}]=${v.t2} end`,
-      TFORLOOP: `if ${v.type}(${v.R}[${v.a}+${regBias}])=="table" then local ${v.t3}=${v.getmetatable}(${v.R}[${v.a}+${regBias}]);if not(${v.t3} and ${v.t3}.__call)then ${v.R}[${v.a}+1+${regBias}]=${v.R}[${v.a}+${regBias}];${v.R}[${v.a}+${regBias}]=next;${v.R}[${v.a}+2+${regBias}]=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${v.R}[${v.a}+${regBias}](${v.R}[${v.a}+1+${regBias}],${v.R}[${v.a}+2+${regBias}]));` +
-        `for ${v.i}=1,${v.c} do ${v.R}[${v.a}+2+${v.i}+${regBias}]=${v.t1}[${v.i}] end;` +
-        `if ${v.R}[${v.a}+3+${regBias}]~=nil then ${v.R}[${v.a}+2+${regBias}]=${v.R}[${v.a}+3+${regBias}] else ${v.pc}=${v.pc}+1 end`
+        `if ${v.t3}[1]==1 then local ${v.t4}=${v.t3}[2];local ${v.t5}=${v.openUp}[${v.t4}];if not ${v.t5} then ${v.t5}={0,${v.R},${v.t4}+${v.pBias}};${v.openUp}[${v.t4}]=${v.t5} end;${v.t2}[${v.i}]=${v.t5} ` +
+        `else ${v.t2}[${v.i}]=${v.upvals}[${v.t3}[2]+1] end end;${v.R}[${v.a}+${v.pBias}]=${v.exec}(${v.t1},${v.env},${v.t2})`,
+      VARARG: `local ${v.t1}=${v.b}==0 and #${v.args} or(${v.b}-1);for ${v.i}=1,${v.t1} do ${v.R}[${v.a}+${v.i}-1+${v.pBias}]=${v.args}[${v.i}] end;if ${v.b}==0 then ${v.top}=${v.a}+${v.t1}-1 end`,
+      FORPREP: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.a}+${v.pBias}]-${v.R}[${v.a}+2+${v.pBias}];${v.pc}=${v.pc}+${v.b}`,
+      FORLOOP: `local ${v.t1}=${v.R}[${v.a}+2+${v.pBias}];local ${v.t2}=${v.R}[${v.a}+${v.pBias}]+${v.t1};${v.R}[${v.a}+${v.pBias}]=${v.t2};local ${v.t3}=${v.R}[${v.a}+1+${v.pBias}];` +
+        `if(${v.t1}>0 and ${v.t2}<=${v.t3})or(${v.t1}<=0 and ${v.t2}>=${v.t3})then ${v.pc}=${v.pc}+${v.b};${v.R}[${v.a}+3+${v.pBias}]=${v.t2} end`,
+      TFORLOOP: `if ${v.type}(${v.R}[${v.a}+${v.pBias}])=="table" then local ${v.t3}=${v.getmetatable}(${v.R}[${v.a}+${v.pBias}]);if not(${v.t3} and ${v.t3}.__call)then ${v.R}[${v.a}+1+${v.pBias}]=${v.R}[${v.a}+${v.pBias}];${v.R}[${v.a}+${v.pBias}]=next;${v.R}[${v.a}+2+${v.pBias}]=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${v.R}[${v.a}+${v.pBias}](${v.R}[${v.a}+1+${v.pBias}],${v.R}[${v.a}+2+${v.pBias}]));` +
+        `for ${v.i}=1,${v.c} do ${v.R}[${v.a}+2+${v.i}+${v.pBias}]=${v.t1}[${v.i}] end;` +
+        `if ${v.R}[${v.a}+3+${v.pBias}]~=nil then ${v.R}[${v.a}+2+${v.pBias}]=${v.R}[${v.a}+3+${v.pBias}] else ${v.pc}=${v.pc}+1 end`,
+      SUPER_GETG_LOADK: `${v.R}[${v.a}+${v.pBias}]=${v.env}[${getConstExpr(`${v.b}+1`)}];${v.R}[${v.a}+1+${v.pBias}]=${getConstExpr(`${v.c}+1`)}`,
+      SUPER_LOADK_RET: `${v.closeUp}(0);return ${getConstExpr(`${v.b}+1`)}`
     };
 
     // 20 Fake/Decoy Opcodes
-    opHandlers.FAKE0 = `${v.R}[${v.a}+${regBias}]=${v.bxor}(${v.R}[${v.b}+${regBias}]or 0,${v.c});${v.pc}=${v.pc}+(${v.a}%2)`;
-    opHandlers.FAKE1 = `${v.R}[${v.a}+${regBias}]=${v.consts}[(${v.b}%#${v.consts})+1]`;
-    opHandlers.FAKE2 = `local ${v.t1}=${v.R}[${v.b}+${regBias}]or{};${v.R}[${v.a}+${regBias}]=${v.t1}[${v.c}]`;
-    opHandlers.FAKE3 = `if ${v.R}[${v.a}+${regBias}]==${v.R}[${v.b}+${regBias}] then ${v.pc}=${v.pc}+${v.c} end`;
-    opHandlers.FAKE4 = `${v.R}[${v.a}+${regBias}]=${v.band}(${v.R}[${v.b}+${regBias}]or 1,${v.c}+255)`;
-    opHandlers.FAKE5 = `${v.env}[${v.consts}[1]]=${v.R}[${v.a}+${regBias}]`;
-    opHandlers.FAKE6 = `local ${v.t1}=${v.packFn}(${v.R}[${v.b}+${regBias}]);${v.R}[${v.a}+${regBias}]=${v.t1}[1]`;
-    opHandlers.FAKE7 = `${v.R}[${v.a}+${regBias}]=${v.lshift}(${v.R}[${v.b}+${regBias}]or 0,${v.c}%8)`;
-    opHandlers.FAKE8 = `${v.R}[${v.a}+${regBias}]=${v.rshift}(${v.R}[${v.b}+${regBias}]or 0,${v.c}%8)`;
-    opHandlers.FAKE9 = `for ${v.i}=1,${v.b}%4 do ${v.R}[${v.a}+${regBias}]=${v.i} end`;
-    opHandlers.FAKE10 = `${v.R}[${v.a}+${regBias}]=(${v.R}[${v.b}+${regBias}]or 0)*(${v.c}+1)`;
-    opHandlers.FAKE11 = `${v.closeUp}(${v.a}+99);${v.R}[${v.a}+${regBias}]=nil`;
-    opHandlers.FAKE12 = `${v.R}[${v.a}+${regBias}]=${v.exec}(${v.protos}[1],${v.env},${v.upvals})`;
-    opHandlers.FAKE13 = `${v.R}[${v.a}+${regBias}]=${v.readUp}(${v.upvals}[1])`;
-    opHandlers.FAKE14 = `${v.writeUp}(${v.upvals}[1],${v.R}[${v.b}+${regBias}])`;
-    opHandlers.FAKE15 = `if ${opaqueTrue()} then ${v.R}[${v.a}+${regBias}]=${v.R}[${v.b}+${regBias}] else ${v.pc}=${v.pc}+1 end`;
-    opHandlers.FAKE16 = `${v.R}[${v.a}+${regBias}]=${v.tonumber}(${v.R}[${v.b}+${regBias}])or 0`;
-    opHandlers.FAKE17 = `${v.R}[${v.a}+${regBias}]=${v.schar}((${v.b}%90)+33)`;
-    opHandlers.FAKE18 = `local ${v.t1}=#${v.code};${v.R}[${v.a}+${regBias}]=${v.t1}-${v.c}`;
-    opHandlers.FAKE19 = `if ${v.op}==${obfNum(999)} then ${v.R}[${v.a}+${regBias}]=${v.env} end`;
-    opHandlers.FAKE20 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+3,${v.c}+1)`;
-    opHandlers.FAKE21 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+4,${v.c}+8)`;
-    opHandlers.FAKE22 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+5,${v.c}+15)`;
-    opHandlers.FAKE23 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+6,${v.c}+22)`;
-    opHandlers.FAKE24 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+7,${v.c}+29)`;
-    opHandlers.FAKE25 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+8,${v.c}+36)`;
-    opHandlers.FAKE26 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+9,${v.c}+43)`;
-    opHandlers.FAKE27 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+10,${v.c}+50)`;
-    opHandlers.FAKE28 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+11,${v.c}+57)`;
-    opHandlers.FAKE29 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+12,${v.c}+64)`;
-    opHandlers.FAKE30 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+13,${v.c}+71)`;
-    opHandlers.FAKE31 = `${v.R}[${v.a}+${regBias}]=${v.bxor}((${v.R}[${v.b}+${regBias}]or 0)+14,${v.c}+78)`;
+    opHandlers.FAKE0 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}(${v.R}[${v.b}+${v.pBias}]or 0,${v.c});${v.pc}=${v.pc}+(${v.a}%2)`;
+    opHandlers.FAKE1 = `${v.R}[${v.a}+${v.pBias}]=${v.consts}[(${v.b}%#${v.consts})+1]`;
+    opHandlers.FAKE2 = `local ${v.t1}=${v.R}[${v.b}+${v.pBias}]or{};${v.R}[${v.a}+${v.pBias}]=${v.t1}[${v.c}]`;
+    opHandlers.FAKE3 = `if ${v.R}[${v.a}+${v.pBias}]==${v.R}[${v.b}+${v.pBias}] then ${v.pc}=${v.pc}+${v.c} end`;
+    opHandlers.FAKE4 = `${v.R}[${v.a}+${v.pBias}]=${v.band}(${v.R}[${v.b}+${v.pBias}]or 1,${v.c}+255)`;
+    opHandlers.FAKE5 = `${v.env}[${v.consts}[1]]=${v.R}[${v.a}+${v.pBias}]`;
+    opHandlers.FAKE6 = `local ${v.t1}=${v.packFn}(${v.R}[${v.b}+${v.pBias}]);${v.R}[${v.a}+${v.pBias}]=${v.t1}[1]`;
+    opHandlers.FAKE7 = `${v.R}[${v.a}+${v.pBias}]=${v.lshift}(${v.R}[${v.b}+${v.pBias}]or 0,${v.c}%8)`;
+    opHandlers.FAKE8 = `${v.R}[${v.a}+${v.pBias}]=${v.rshift}(${v.R}[${v.b}+${v.pBias}]or 0,${v.c}%8)`;
+    opHandlers.FAKE9 = `for ${v.i}=1,${v.b}%4 do ${v.R}[${v.a}+${v.pBias}]=${v.i} end`;
+    opHandlers.FAKE10 = `${v.R}[${v.a}+${v.pBias}]=(${v.R}[${v.b}+${v.pBias}]or 0)*(${v.c}+1)`;
+    opHandlers.FAKE11 = `${v.closeUp}(${v.a}+99);${v.R}[${v.a}+${v.pBias}]=nil`;
+    opHandlers.FAKE12 = `${v.R}[${v.a}+${v.pBias}]=${v.exec}(${v.protos}[1],${v.env},${v.upvals})`;
+    opHandlers.FAKE13 = `${v.R}[${v.a}+${v.pBias}]=${v.readUp}(${v.upvals}[1])`;
+    opHandlers.FAKE14 = `${v.writeUp}(${v.upvals}[1],${v.R}[${v.b}+${v.pBias}])`;
+    opHandlers.FAKE15 = `if ${opaqueTrue()} then ${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}] else ${v.pc}=${v.pc}+1 end`;
+    opHandlers.FAKE16 = `${v.R}[${v.a}+${v.pBias}]=${v.tonumber}(${v.R}[${v.b}+${v.pBias}])or 0`;
+    opHandlers.FAKE17 = `${v.R}[${v.a}+${v.pBias}]=${v.schar}((${v.b}%90)+33)`;
+    opHandlers.FAKE18 = `local ${v.t1}=#${v.code};${v.R}[${v.a}+${v.pBias}]=${v.t1}-${v.c}`;
+    opHandlers.FAKE19 = `if ${v.op}==${obfNum(999)} then ${v.R}[${v.a}+${v.pBias}]=${v.env} end`;
+    opHandlers.FAKE20 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+3,${v.c}+1)`;
+    opHandlers.FAKE21 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+4,${v.c}+8)`;
+    opHandlers.FAKE22 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+5,${v.c}+15)`;
+    opHandlers.FAKE23 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+6,${v.c}+22)`;
+    opHandlers.FAKE24 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+7,${v.c}+29)`;
+    opHandlers.FAKE25 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+8,${v.c}+36)`;
+    opHandlers.FAKE26 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+9,${v.c}+43)`;
+    opHandlers.FAKE27 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+10,${v.c}+50)`;
+    opHandlers.FAKE28 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+11,${v.c}+57)`;
+    opHandlers.FAKE29 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+12,${v.c}+64)`;
+    opHandlers.FAKE30 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+13,${v.c}+71)`;
+    opHandlers.FAKE31 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+14,${v.c}+78)`;
 
     function buildDispatchTree(lo, hi) {
       if (lo === hi) return opHandlers[opPerm[lo]];
@@ -1960,7 +2071,7 @@
     }
 
     // Bind dynamic opSalt2 to checksum!
-    bodyParts.push(`local ${v.opSalt2Dyn}=${v.bxor}(${opSalt2Bound},${v.band}(${v.chk},255));local ${v.aSalt2Dyn}=${v.bxor}(${aSalt2Bound},${v.band}(${v.vmChk},65535));`);
+    bodyParts.push(`local ${v.rtSig}=${opts.antiSpy ? `((${v.type}(${v.pcallFn})=="function" and 17 or 3)+(${v.type}(${v.sbyte})=="function" and 31 or 5)+(${v.type}(${v.tconcat})=="function" and 47 or 7)+(${v.sbyte}("A")==65 and 73 or 11))` : '0'};local ${v.opSalt2Dyn}=${v.bxor}(${v.bxor}(${opSalt2Bound},${v.band}(${v.chk},255)),${v.rtSig});local ${v.aSalt2Dyn}=${v.bxor}(${aSalt2Bound},${v.band}(${v.vmChk},65535));`);
 
     bodyParts.push(`local ${v.pos}=1;`);
     bodyParts.push(`local function ${v.ru8}()local ${v.t1}=${v.raw}[${v.pos}];${v.pos}=${v.pos}+1;return ${v.t1} end;`);
@@ -1978,12 +2089,12 @@
       bodyParts.push(`local function ${v.rstr}()local ${v.sl}=${v.ru32}();local ${v.sk}=${v.bxor}(${v.ru8}(),${strSeedXor});local ${v.st}={};for ${v.i}=1,${v.sl} do ${v.st}[${v.sl}-${v.i}+1]=${v.schar}(${v.bxor}(${v.ru8}(),(${v.sk}+(${v.i}-1)*${strMul})%256)) end;return ${v.tconcat}(${v.st}) end;`);
     }
 
-    bodyParts.push(`local function ${v.rproto}()local ${v.p_np},${v.p_va},${v.p_ms}=${v.ru8}(),${v.ru8}(),${v.ru8}();` +
+    bodyParts.push(`local function ${v.rproto}()local ${v.p_np},${v.p_va},${v.p_ms},${v.p_psalt},${v.p_pbias}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru32}();` +
       `local ${v.p_nc}=${v.ru32}();local ${v.p_cs}={};for ${v.i}=1,${v.p_nc} do local ${v.p_ct}=${v.ru8}();if ${v.p_ct}==${tagNum} then ${v.p_cs}[${v.i}]=${v.rf64}() elseif ${v.p_ct}==${tagStr} then ${v.p_cs}[${v.i}]=${v.rstr}() end end;` +
       `local ${v.p_nu}=${v.ru32}();local ${v.p_us}={};for ${v.i}=1,${v.p_nu} do ${v.p_us}[${v.i}]={${v.ru8}(),${v.ru8}()} end;` +
       `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};for ${v.i}=1,${v.p_ni} do local ${v.p_it}={};${v.p_it}[${idxOp}]=${v.ru8}();${v.p_it}[${idxA}]=${v.ru32}();${v.p_it}[${idxB}]=${v.ru32}();${v.p_it}[${idxC}]=${v.ru32}();${v.p_cd}[${v.i}]=${v.p_it} end;` +
       `local ${v.p_npr}=${v.ru32}();local ${v.p_ps}={};for ${v.i}=1,${v.p_npr} do ${v.p_ps}[${v.i}]=${v.rproto}() end;` +
-      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};return ${v.p_res} end;`);
+      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};return ${v.p_res} end;`);
 
     // Wrap proto decoding in pcall so structural corruption prints "hell nahhhh"
     bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then ${v.trapFn}();return end;`);
@@ -1993,13 +2104,13 @@
     bodyParts.push(`local function ${v.writeUp}(${v.uArg},${v.uVal})if ${v.uArg}[1]==1 then ${v.uArg}[2]=${v.uVal} else ${v.uArg}[2][${v.uArg}[3]]=${v.uVal} end end;`);
 
     bodyParts.push(`local function ${v.exec}(${v.proto},${v.env},${v.upvals})return function(...)`);
-    bodyParts.push(`local ${v.R}={};local ${v.args}={};local ${v.narg}=${v.select}("#",...);local ${v.np}=${v.proto}[${idxParams}];` +
-      `for ${v.i}=1,${v.np} do ${v.R}[${v.i}-1+${regBias}]=${v.select}(${v.i},...) end;` +
+    bodyParts.push(`local ${v.R}={};local ${v.args}={};local ${v.narg}=${v.select}("#",...);local ${v.np}=${v.proto}[${idxParams}];local ${v.pSalt}=${v.proto}[${idxPSalt}];local ${v.pBias}=${v.proto}[${idxPBias}];` +
+      `for ${v.i}=1,${v.np} do ${v.R}[${v.i}-1+${v.pBias}]=${v.select}(${v.i},...) end;` +
       `if ${v.proto}[${idxVararg}]==1 then for ${v.i}=${v.np}+1,${v.narg} do ${v.args}[${v.i}-${v.np}]=${v.select}(${v.i},...) end end;` +
       `local ${v.consts}=${v.proto}[${idxConsts}];local ${v.code}=${v.proto}[${idxCode}];local ${v.protos}=${v.proto}[${idxProtos}];local ${v.pc}=1;local ${v.top}=0;local ${v.openUp}={};` +
       `local function ${v.closeUp}(${v.cFrom})for ${v.ck},${v.cu} in pairs(${v.openUp})do if ${v.ck}>=${v.cFrom} then ${v.cu}[1]=1;${v.cu}[2]=${v.R}[${v.cu}[3]];${v.openUp}[${v.ck}]=nil end end end;` +
       `while ${opaqueTrue()} do local ${v.ins}=${v.code}[${v.pc}];if ${v.type}(${v.ins})~="table" then ${v.trapFn}();return end;` +
-      `local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${opSalt1}+${v.opSalt2Dyn})%256);` +
+      `local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${opSalt1}+${v.opSalt2Dyn}+${v.pSalt})%256);` +
       `local ${v.a}=(${v.ins}[${idxA}]-(${v.pc}*${aSalt1}+${v.aSalt2Dyn}))%4294967296;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
       `local ${v.b}=(${v.ins}[${idxB}]-(${v.pc}*${bSalt1}+${bSalt2}))%4294967296;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
       `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${cSalt1}+${cSalt2}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
