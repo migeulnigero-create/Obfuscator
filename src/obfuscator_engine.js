@@ -1447,6 +1447,177 @@
   // =========================================================================
   // 5. v4 Extreme Fortress VM Emitter (3-Round S-Box + Feistel + LCG + Active Anti-Tamper)
   // =========================================================================
+
+  // =========================================================================
+  // V9 SOVEREIGN HELPERS: Junk AST, Forensic Watermark, Multi-File Bundler
+  // =========================================================================
+  function injectJunkAst(ast, rng) {
+    if (!ast || !Array.isArray(ast.body)) return;
+    function makeOpaqueFalseIf(seedIdx) {
+      const a = rng.nextInt(17, 199);
+      const b = rng.nextInt(23, 251);
+      const lhs = {
+        type: 'BinExpr', op: '+',
+        left: { type: 'BinExpr', op: '*', left: { type: 'Number', value: a }, right: { type: 'Number', value: a } },
+        right: { type: 'Number', value: b }
+      };
+      const rhs = { type: 'Number', value: a * a + b + rng.nextInt(1, 7) };
+      const jName1 = '__v9j_' + seedIdx + '_' + rng.nextInt(10, 99);
+      const jName2 = '__v9k_' + seedIdx + '_' + rng.nextInt(10, 99);
+      const deadBody = [
+        {
+          type: 'LocalStmt',
+          names: [jName1, jName2],
+          init: [
+            { type: 'Number', value: rng.nextInt(100, 9999) },
+            { type: 'String', value: 'v9_' + rng.nextU32().toString(36) }
+          ]
+        },
+        {
+          type: 'AssignStmt',
+          targets: [{ type: 'Ident', name: jName1 }],
+          values: [{
+            type: 'BinExpr', op: '+',
+            left: { type: 'BinExpr', op: '*', left: { type: 'Ident', name: jName1 }, right: { type: 'Number', value: rng.nextInt(3, 19) } },
+            right: { type: 'Number', value: rng.nextInt(11, 97) }
+          }]
+        }
+      ];
+      return {
+        type: 'IfStmt',
+        clauses: [{ cond: { type: 'BinExpr', op: '==', left: lhs, right: rhs }, body: deadBody }],
+        elseBody: null
+      };
+    }
+    let counter = 0;
+    function walkBlock(stmts, depth) {
+      if (!Array.isArray(stmts) || depth > 4) return;
+      // Inject 1 dead branch at start of block (safe before any return)
+      if (stmts.length > 0 && stmts[0].type !== 'ReturnStmt') {
+        stmts.unshift(makeOpaqueFalseIf(++counter));
+      }
+      for (let i = 0; i < stmts.length; i++) {
+        const s = stmts[i];
+        if (!s) continue;
+        if (s.type === 'LocalFuncStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'WhileStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'NumericForStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'GenericForStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'IfStmt' && s.clauses) {
+          for (const cl of s.clauses) {
+            if (cl.body && cl.cond && !(cl.cond.type === 'BinExpr' && cl.cond.op === '==')) {
+              walkBlock(cl.body, depth + 1);
+            }
+          }
+          if (s.elseBody) walkBlock(s.elseBody, depth + 1);
+        }
+      }
+    }
+    walkBlock(ast.body, 0);
+  }
+
+  function encodeForensicDecoySbox(rng, forensicId) {
+    const bytes = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) bytes[i] = rng.nextInt(0, 255);
+    const cleanId = (typeof forensicId === 'string') ? forensicId.trim() : '';
+    if (cleanId.length > 0) {
+      // UTF-8 encode forensicId (max 120 bytes)
+      const utf8 = [];
+      for (let i = 0; i < cleanId.length && utf8.length < 120; i++) {
+        const c = cleanId.charCodeAt(i);
+        if (c < 0x80) utf8.push(c);
+        else if (c < 0x800) utf8.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F));
+        else utf8.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+      }
+      const s0 = bytes[252], s1 = bytes[253], s2 = bytes[254], s3 = bytes[255];
+      let crc1 = 0x5A, crc2 = 0xA5;
+      for (let i = 0; i < utf8.length; i++) {
+        crc1 = (crc1 ^ utf8[i]) & 0xFF;
+        crc2 = ((crc2 + utf8[i] * 7 + i) & 0xFF);
+      }
+      const payload = [0xA9, 0x5C, 0x3E, utf8.length & 0xFF, ...utf8, crc1, crc2];
+      for (let i = 0; i < payload.length; i++) {
+        const k = (s0 * 31 + s1 * 17 + i * (s2 | 1) + s3) & 0xFF;
+        bytes[i] = (payload[i] ^ k) & 0xFF;
+      }
+    }
+    let hex = '';
+    for (let i = 0; i < 256; i++) hex += bytes[i].toString(16).padStart(2, '0');
+    return hex;
+  }
+
+  function extractForensicId(obfuscatedCode) {
+    if (typeof obfuscatedCode !== 'string' || obfuscatedCode.length < 512) {
+      return { found: false, forensicId: null };
+    }
+    const hexRe = /"([0-9a-fA-F]{512})"/g;
+    let m;
+    while ((m = hexRe.exec(obfuscatedCode)) !== null) {
+      const hex = m[1];
+      const bytes = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      const s0 = bytes[252], s1 = bytes[253], s2 = bytes[254], s3 = bytes[255];
+      const dec = (idx) => (bytes[idx] ^ ((s0 * 31 + s1 * 17 + idx * (s2 | 1) + s3) & 0xFF)) & 0xFF;
+      if (dec(0) === 0xA9 && dec(1) === 0x5C && dec(2) === 0x3E) {
+        const len = dec(3);
+        if (len >= 1 && len <= 120) {
+          const utf8 = [];
+          let crc1 = 0x5A, crc2 = 0xA5;
+          for (let i = 0; i < len; i++) {
+            const b = dec(4 + i);
+            utf8.push(b);
+            crc1 = (crc1 ^ b) & 0xFF;
+            crc2 = ((crc2 + b * 7 + i) & 0xFF);
+          }
+          if (dec(4 + len) === crc1 && dec(5 + len) === crc2) {
+            // Decode UTF-8
+            let out = '';
+            for (let i = 0; i < utf8.length;) {
+              const b0 = utf8[i++];
+              if (b0 < 0x80) out += String.fromCharCode(b0);
+              else if ((b0 & 0xE0) === 0xC0) out += String.fromCharCode(((b0 & 0x1F) << 6) | (utf8[i++] & 0x3F));
+              else out += String.fromCharCode(((b0 & 0x0F) << 12) | ((utf8[i++] & 0x3F) << 6) | (utf8[i++] & 0x3F));
+            }
+            return { found: true, forensicId: out };
+          }
+        }
+      }
+    }
+    return { found: false, forensicId: null };
+  }
+
+  function bundleModules(modules, entryName) {
+    if (!Array.isArray(modules) || modules.length === 0) return '';
+    const norm = (name) => String(name || '').trim().replace(/^\.\//, '').replace(/\.(luau|lua)$/i, '');
+    const entry = norm(entryName || modules[0].name);
+    const lines = [];
+    lines.push('local __v9_mods = {}');
+    lines.push('local __v9_cache = {}');
+    lines.push('local __v9_orig_req = require');
+    lines.push('local function require(target)');
+    lines.push('  if type(target) == "string" then');
+    lines.push('    local k = string.gsub(string.gsub(target, "^%./", ""), "%.luau?$", "")');
+    lines.push('    if __v9_cache[k] ~= nil then return __v9_cache[k] end');
+    lines.push('    if __v9_mods[k] then');
+    lines.push('      local res = __v9_mods[k]()');
+    lines.push('      if res == nil then res = true end');
+    lines.push('      __v9_cache[k] = res');
+    lines.push('      return res');
+    lines.push('    end');
+    lines.push('  end');
+    lines.push('  if __v9_orig_req then return __v9_orig_req(target) end');
+    lines.push('  error("Module not found: " .. tostring(target))');
+    lines.push('end');
+    for (const mod of modules) {
+      const key = norm(mod.name);
+      lines.push(`__v9_mods[${JSON.stringify(key)}] = function()`);
+      lines.push(mod.code || '');
+      lines.push('end');
+    }
+    lines.push(`return require(${JSON.stringify(entry)})`);
+    return lines.join('\n');
+  }
+
   function obfuscate(source, options = {}) {
     const seed = options.seed !== undefined ? (options.seed >>> 0) : ((Math.random() * 0xFFFFFFFF) >>> 0);
     const rng = createRNG(seed);
@@ -1476,11 +1647,23 @@
       tamperMessage: (typeof options.tamperMessage === 'string' && options.tamperMessage.length > 0) ? options.tamperMessage : 'hell nah',
       watermark: typeof options.watermark === 'string' ? options.watermark.trim() : '',
       wasmCore: options.wasmCore || null,
-      minify: options.minify !== false
+      minify: options.minify !== false,
+      heterogeneousVm: options.heterogeneousVm !== false,
+      vmArch: options.vmArch === 'stack' ? 'stack' : 'register',
+      rollingOpcodes: options.rollingOpcodes !== false,
+      registerPermutation: options.registerPermutation !== false,
+      stringSplitting: options.stringSplitting !== false,
+      junkAst: options.junkAst !== false,
+      antiTiming: options.antiTiming !== false,
+      placeIdLock: typeof options.placeIdLock === 'string' ? options.placeIdLock.trim() : '',
+      forensicId: typeof options.forensicId === 'string' ? options.forensicId.trim() : ''
     };
 
     const tokens = tokenize(source);
     const ast = parse(tokens);
+    if (opts.junkAst && !options._isStage2) {
+      injectJunkAst(ast, rng);
+    }
     const rootProto = compileChunk(ast, rng, opts);
 
     // Randomize opcode mapping including 20 fake/decoy opcodes
@@ -1526,13 +1709,16 @@
     const iOrder = rng.shuffle([1, 2, 3, 4]);
     const idxOp = iOrder[0], idxA = iOrder[1], idxB = iOrder[2], idxC = iOrder[3];
 
-    const tagPool = rng.shuffle([19, 47, 83, 137, 173, 211, 239]);
-    const tagNil = tagPool[0], tagNum = tagPool[1], tagStr = tagPool[2];
+    const rollMul = (rng.nextInt(3, 125) * 2) + 1;
+    const rollAdd = rng.nextInt(11, 241);
 
-    const pOrder = rng.shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const tagPool = rng.shuffle([19, 47, 83, 137, 173, 211, 239]);
+    const tagNil = tagPool[0], tagNum = tagPool[1], tagStr = tagPool[2], tagStrSplit = tagPool[3];
+
+    const pOrder = rng.shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     const idxParams = pOrder[0], idxVararg = pOrder[1], idxStack = pOrder[2];
     const idxConsts = pOrder[3], idxUpvals = pOrder[4], idxCode = pOrder[5], idxProtos = pOrder[6];
-    const idxPSalt = pOrder[7], idxPBias = pOrder[8];
+    const idxPSalt = pOrder[7], idxPBias = pOrder[8], idxPStride = pOrder[9], idxPMod = pOrder[10], idxRSync = pOrder[11];
 
     // Jump-safe peephole pass for Superoperators
     function fuseSuperoperators(p) {
@@ -1612,7 +1798,7 @@
       bytes.push(nk);
       for (let i = 0; i < 8; i++) bytes.push((u8[i] ^ ((nk + i * numMul) & 0xFF)) & 0xFF);
     }
-    function writeStr(s) {
+    function utf8Bytes(s) {
       const enc = [];
       for (let i = 0; i < s.length; i++) {
         let code = s.charCodeAt(i);
@@ -1620,6 +1806,9 @@
         else if (code < 0x800) enc.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F));
         else enc.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
       }
+      return enc;
+    }
+    function writeStrBytes(enc) {
       writeU32(enc.length);
       const k = rng.nextInt(1, 254);
       writeU8(k ^ strSeedXor);
@@ -1628,23 +1817,50 @@
         writeU8((enc[i] ^ ((k + revIdx * strMul) & 0xFF)) & 0xFF);
       }
     }
+    function writeStr(s) {
+      writeStrBytes(utf8Bytes(s));
+    }
 
+    const regPrimes = [251, 509, 1021, 2039, 4093, 8191];
     function serializeProto(p) {
       const pOpSalt = rng.nextInt(13, 241);
       const pRegBias = rng.nextInt(31, 499);
+      const needMod = Math.max(251, (p.maxStack || 32) + 64);
+      let pRegMod = 8191;
+      for (const pr of regPrimes) { if (pr >= needMod) { pRegMod = pr; break; } }
+      const pRegStride = opts.registerPermutation ? rng.nextInt(3, 247) : 1;
       writeU8(p.params);
       writeU8(p.isVararg);
       writeU8(p.maxStack);
       writeU8(pOpSalt);
       writeU32(pRegBias);
+      writeU8(pRegStride);
+      writeU32(pRegMod);
       writeU32(p.consts.length);
       for (const c of p.consts) {
         if (typeof c === 'number') {
           writeU8(tagNum);
           writeF64(c);
         } else if (typeof c === 'string') {
-          writeU8(tagStr);
-          writeStr(c);
+          const enc = utf8Bytes(c);
+          if (opts.constantEncryption && opts.stringSplitting && enc.length >= 6) {
+            writeU8(tagStrSplit);
+            const shardCount = Math.min(4, Math.max(2, rng.nextInt(2, 4)));
+            const shards = [];
+            let off = 0;
+            for (let si = 0; si < shardCount; si++) {
+              const remShards = shardCount - si;
+              const remBytes = enc.length - off;
+              const take = (si === shardCount - 1) ? remBytes : Math.max(1, Math.floor(remBytes / remShards));
+              shards.push(enc.slice(off, off + take));
+              off += take;
+            }
+            writeU8(shards.length);
+            for (const sh of shards) writeStrBytes(sh);
+          } else {
+            writeU8(tagStr);
+            writeStrBytes(enc);
+          }
         } else {
           writeU8(tagNil);
         }
@@ -1654,8 +1870,48 @@
         writeU8(u.isLocal);
         writeU8(u.index);
       }
+
+      // Compute basic-block leaders for Rolling State Opcode Encryption
+      const leaders = new Set();
+      const rollSeeds = new Map();
+      const rollArr = new Uint8Array(p.code.length);
+      if (opts.rollingOpcodes && p.code.length > 0) {
+        leaders.add(1);
+        for (let i = 0; i < p.code.length; i++) {
+          const ins = p.code[i];
+          const pc1 = i + 1;
+          if (ins.op === 'JMP' || ins.op === 'FORPREP') {
+            const t = pc1 + 1 + ins.b;
+            if (t >= 1 && t <= p.code.length) leaders.add(t);
+          } else if (ins.op === 'FORLOOP') {
+            const t = pc1 + 1 + ins.b;
+            if (t >= 1 && t <= p.code.length) leaders.add(t);
+            if (pc1 + 1 <= p.code.length) leaders.add(pc1 + 1);
+          } else if (ins.op === 'EQ' || ins.op === 'LT' || ins.op === 'LE' || ins.op === 'TEST' || ins.op === 'TFORLOOP') {
+            if (pc1 + 1 <= p.code.length) leaders.add(pc1 + 1);
+            if (pc1 + 2 <= p.code.length) leaders.add(pc1 + 2);
+          } else if (ins.op === 'LOADBOOL' && ins.c !== 0) {
+            if (pc1 + 1 <= p.code.length) leaders.add(pc1 + 1);
+            if (pc1 + 2 <= p.code.length) leaders.add(pc1 + 2);
+          }
+        }
+        for (const L of leaders) rollSeeds.set(L, rng.nextInt(1, 254));
+        let curRoll = 0;
+        for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
+          if (rollSeeds.has(pc1)) curRoll = rollSeeds.get(pc1);
+          rollArr[pc1 - 1] = curRoll;
+          const rawOp = opMap[p.code[pc1 - 1].op];
+          curRoll = (curRoll * rollMul + rawOp + rollAdd) & 0xFF;
+        }
+      }
+      writeU32(rollSeeds.size);
+      for (const [lPc, lSeed] of rollSeeds.entries()) {
+        writeU32(lPc);
+        writeU8(lSeed);
+      }
+
       writeU32(p.code.length);
-      if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions_v8 === 'function' && p.code.length > 0) {
+      if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions_v9 === 'function' && p.code.length > 0) {
         const n = p.code.length;
         const rawOps = new Uint8Array(n);
         const rawA = new Uint32Array(n);
@@ -1668,8 +1924,8 @@
           rawB[i] = ins.b >>> 0;
           rawC[i] = ins.c >>> 0;
         }
-        const packed = opts.wasmCore.encode_proto_instructions_v8(
-          rawOps, rawA, rawB, rawC,
+        const packed = opts.wasmCore.encode_proto_instructions_v9(
+          rawOps, rawA, rawB, rawC, rollArr,
           opSalt1 >>> 0, opQuadSalt >>> 0, opSalt2 >>> 0, pOpSalt >>> 0,
           aSalt1 >>> 0, aQuadSalt >>> 0, aSalt2 >>> 0,
           bSalt1 >>> 0, bSalt2 >>> 0,
@@ -1682,7 +1938,8 @@
           const rawOp = opMap[ins.op];
           const pcMod = pc1 % 251;
           const pcSq = pcMod * pcMod;
-          const maskedOp = (rawOp ^ ((pc1 * opSalt1 + pcSq * opQuadSalt + opSalt2 + pOpSalt) & 0xFF)) & 0xFF;
+          const rVal = rollArr[pc1 - 1];
+          const maskedOp = (rawOp ^ ((pc1 * opSalt1 + pcSq * opQuadSalt + opSalt2 + pOpSalt + rVal) & 0xFF)) & 0xFF;
           const encA = ((ins.a >>> 0) + ((pc1 * aSalt1 + pcSq * aQuadSalt + aSalt2) >>> 0)) >>> 0;
           const encB = ((ins.b >>> 0) + ((pc1 * bSalt1 + bSalt2) >>> 0)) >>> 0;
           const encC = ((ins.c >>> 0) + ((pc1 * cSalt1 + cSalt2) >>> 0)) >>> 0;
@@ -1825,12 +2082,11 @@
 
     // Encode invSbox + decoy fake S-Box to confuse static analysis
     let invSboxStr = '';
-    let decoySboxStr = '';
     for (let i = 0; i < 256; i++) {
       const val = (invSbox[i] ^ ((sboxMask + i * 3) & 0xFF)) & 0xFF;
       invSboxStr += val.toString(16).padStart(2, '0');
-      decoySboxStr += rng.nextInt(0, 255).toString(16).padStart(2, '0');
     }
+    const decoySboxStr = encodeForensicDecoySbox(rng, opts.forensicId);
     const outerTrapMode = rng.nextInt(0, 2);
     const outerTrapEncV8 = [];
     for (let i = 0; i < trapBytes.length; i++) {
@@ -1844,7 +2100,7 @@
     const tamperOkVal = rng.nextInt(10001, 89999);
     // Compute VM self-integrity hash over alpha, decoySbox, sboxRaw, chunkTbl, idxTbl, opSaltVar, tamperOkVal, and key params
     const vmMaterial = alpha + '|' + decoySboxStr + '|' + invSboxStr + '|' + chunkPool.join('|') + '|' + realIndices.join(',') +
-      '|' + [opSaltVarVal, tamperOkVal, lcgA, lcgC, streamMul, feistelKey1, feistelKey2, fbMul, fbAdd, permA, permB, opSalt1, opQuadSalt, aSalt1, aQuadSalt, bSalt1, cSalt1, numMul, idxOp, idxA, idxB, idxC].join(',');
+      '|' + [opSaltVarVal, tamperOkVal, rollMul, rollAdd, lcgA, lcgC, streamMul, feistelKey1, feistelKey2, fbMul, fbAdd, permA, permB, opSalt1, opQuadSalt, aSalt1, aQuadSalt, bSalt1, cSalt1, numMul, idxOp, idxA, idxB, idxC].join(',');
     let vmHash = 0x5A5A5;
     if (opts.wasmCore && typeof opts.wasmCore.compute_vm_hash === 'function') {
       const matBytes = new Uint8Array(vmMaterial.length);
@@ -1908,7 +2164,7 @@
       'readUp', 'writeUp', 'uArg', 'uVal',
       'exec', 'proto', 'upvals', 'R', 'args', 'narg', 'np', 'consts', 'code', 'protos', 'pc', 'top', 'openUp', 'closeUp',
       'cFrom', 'ck', 'cu', 'ins', 'op', 'a', 'b', 'c', 'i',
-      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerEnv', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo', 'outerA', 'outerB'
+      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerEnv', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo', 'outerA', 'outerB', 'pStride', 'pMod', 'p_pstride', 'p_pmod', 'p_rs', 'p_rn', 'p_rk', 'rSync', 'roll', 'rsVal', 'rmFn', 'rmArg', 'S', 'sp', 'osTbl', 'clkFn', 't0', 'gmRef', 'pidVal', 'shN', 'shT', 'shI', 'shBuf'
     ];
     for (const s of symList) v[s] = g();
 
@@ -1943,56 +2199,83 @@
     }
 
     const strMarker = rng.nextInt(100000, 999999);
+    const strSplitMarker = strMarker + rng.nextInt(1000, 9999);
     const getConstExpr = (idxExpr) => opts.constantEncryption
       ? `${v.decStr}(${v.consts},${idxExpr})`
       : `${v.consts}[${idxExpr}]`;
 
+    // Register slot expression (Affine Bijective Permutation when registerPermutation is ON)
+    const regSlot = (expr) => opts.registerPermutation
+      ? `${v.rmFn}(${expr})`
+      : `(${expr})+${v.pBias}`;
+    const R = (expr) => `${v.R}[${regSlot(expr)}]`;
+    const isStackVm = opts.vmArch === 'stack';
+
+    // Stack-VM helpers (explicit operand evaluation stack S, sp)
+    const sBin = (opSym) => isStackVm
+      ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.c)};local ${v.t1}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1;local ${v.t2}=${v.S}[${v.sp}];${v.S}[${v.sp}]=${v.t2}${opSym}${v.t1};${R(v.a)}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+      : `${R(v.a)}=${R(v.b)}${opSym}${R(v.c)}`;
+
     const opHandlers = {
-      LOADK: `${v.R}[${v.a}+${v.pBias}]=${getConstExpr(`${v.b}+1`)}`,
-      LOADNIL: `for ${v.i}=${v.a},${v.b} do ${v.R}[${v.i}+${v.pBias}]=nil end`,
-      LOADBOOL: `${v.R}[${v.a}+${v.pBias}]=(${v.b}~=0);if ${v.c}~=0 then ${v.pc}=${v.pc}+1 end`,
-      MOVE: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]`,
-      GETGLOBAL: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${v.R}[${v.a}+${v.pBias}]=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}]`,
-      SETGLOBAL: `${v.env}[${getConstExpr(`${v.b}+1`)}]=${v.R}[${v.a}+${v.pBias}]`,
-      GETUPVAL: `${v.R}[${v.a}+${v.pBias}]=${v.readUp}(${v.upvals}[${v.b}+1])`,
-      SETUPVAL: `${v.writeUp}(${v.upvals}[${v.b}+1],${v.R}[${v.a}+${v.pBias}])`,
+      LOADK: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${getConstExpr(`${v.b}+1`)};${R(v.a)}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${getConstExpr(`${v.b}+1`)}`,
+      LOADNIL: `for ${v.i}=${v.a},${v.b} do ${R(v.i)}=nil end`,
+      LOADBOOL: `${R(v.a)}=(${v.b}~=0);if ${v.c}~=0 then ${v.pc}=${v.pc}+1 end`,
+      MOVE: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${R(v.a)}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${R(v.b)}`,
+      GETGLOBAL: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${R(v.a)}=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}]`,
+      SETGLOBAL: `${v.env}[${getConstExpr(`${v.b}+1`)}]=${R(v.a)}`,
+      GETUPVAL: `${R(v.a)}=${v.readUp}(${v.upvals}[${v.b}+1])`,
+      SETUPVAL: `${v.writeUp}(${v.upvals}[${v.b}+1],${R(v.a)})`,
       CLOSE: `${v.closeUp}(${v.a})`,
-      NEWTABLE: `${v.R}[${v.a}+${v.pBias}]={}`,
-      GETTABLE: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}][${v.R}[${v.c}+${v.pBias}]]`,
-      SETTABLE: `${v.R}[${v.a}+${v.pBias}][${v.R}[${v.b}+${v.pBias}]]=${v.R}[${v.c}+${v.pBias}]`,
-      SETLIST: `local ${v.t1}=${v.R}[${v.a}+${v.pBias}];local ${v.t2}=${v.b}==0 and(${v.top}-${v.a})or ${v.b};for ${v.i}=1,${v.t2} do ${v.t1}[${v.c}+${v.i}]=${v.R}[${v.a}+${v.i}+${v.pBias}] end`,
-      SELF: `${v.R}[${v.a}+1+${v.pBias}]=${v.R}[${v.b}+${v.pBias}];${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}][${v.R}[${v.c}+${v.pBias}]]`,
-      ADD: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]+${v.R}[${v.c}+${v.pBias}]`,
-      SUB: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]-${v.R}[${v.c}+${v.pBias}]`,
-      MUL: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]*${v.R}[${v.c}+${v.pBias}]`,
-      DIV: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]/${v.R}[${v.c}+${v.pBias}]`,
-      IDIV: `${v.R}[${v.a}+${v.pBias}]=${v.floor}(${v.R}[${v.b}+${v.pBias}]/${v.R}[${v.c}+${v.pBias}])`,
-      MOD: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]%${v.R}[${v.c}+${v.pBias}]`,
-      POW: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}]^${v.R}[${v.c}+${v.pBias}]`,
-      CONCAT: `local ${v.t1}={};for ${v.i}=${v.b},${v.c} do ${v.t1}[#${v.t1}+1]=${v.R}[${v.i}+${v.pBias}] end;${v.R}[${v.a}+${v.pBias}]=${v.tconcat}(${v.t1})`,
-      UNM: `${v.R}[${v.a}+${v.pBias}]=-${v.R}[${v.b}+${v.pBias}]`,
-      NOT: `${v.R}[${v.a}+${v.pBias}]=not ${v.R}[${v.b}+${v.pBias}]`,
-      LEN: `${v.R}[${v.a}+${v.pBias}]=#${v.R}[${v.b}+${v.pBias}]`,
+      NEWTABLE: `${R(v.a)}={}`,
+      GETTABLE: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.c)};local ${v.t1}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1;${R(v.a)}=${v.S}[${v.sp}][${v.t1}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${R(v.b)}[${R(v.c)}]`,
+      SETTABLE: `${R(v.a)}[${R(v.b)}]=${R(v.c)}`,
+      SETLIST: `local ${v.t1}=${R(v.a)};local ${v.t2}=${v.b}==0 and(${v.top}-${v.a})or ${v.b};for ${v.i}=1,${v.t2} do ${v.t1}[${v.c}+${v.i}]=${R(`${v.a}+${v.i}`)} end`,
+      SELF: `${R(`${v.a}+1`)}=${R(v.b)};${R(v.a)}=${R(v.b)}[${R(v.c)}]`,
+      ADD: sBin('+'),
+      SUB: sBin('-'),
+      MUL: sBin('*'),
+      DIV: sBin('/'),
+      IDIV: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.c)};local ${v.t1}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1;${R(v.a)}=${v.floor}(${v.S}[${v.sp}]/${v.t1});${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${v.floor}(${R(v.b)}/${R(v.c)})`,
+      MOD: sBin('%'),
+      POW: sBin('^'),
+      CONCAT: `local ${v.t1}={};for ${v.i}=${v.b},${v.c} do ${v.t1}[#${v.t1}+1]=${R(v.i)} end;${R(v.a)}=${v.tconcat}(${v.t1})`,
+      UNM: `${R(v.a)}=-${R(v.b)}`,
+      NOT: `${R(v.a)}=not ${R(v.b)}`,
+      LEN: `${R(v.a)}=#${R(v.b)}`,
       JMP: `${v.pc}=${v.pc}+${v.b}`,
-      EQ: `if((${v.R}[${v.b}+${v.pBias}]==${v.R}[${v.c}+${v.pBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
-      LT: `if((${v.R}[${v.b}+${v.pBias}]<${v.R}[${v.c}+${v.pBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
-      LE: `if((${v.R}[${v.b}+${v.pBias}]<=${v.R}[${v.c}+${v.pBias}])~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
-      TEST: `if(not ${v.R}[${v.a}+${v.pBias}])==(${v.c}~=0)then ${v.pc}=${v.pc}+1 end`,
-      CALL: `local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);local ${v.t2},${v.t3}=${v.packFn}(${v.R}[${v.a}+${v.pBias}](${v.unpack}(${v.R},${v.a}+1+${v.pBias},${v.a}+${v.t1}+${v.pBias})));` +
-        `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${v.R}[${v.a}+${v.i}-1+${v.pBias}]=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 ` +
-        `else for ${v.i}=1,${v.c}-1 do ${v.R}[${v.a}+${v.i}-1+${v.pBias}]=${v.t2}[${v.i}] end end`,
-      RETURN: `${v.closeUp}(0);if ${v.b}==0 then return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.top}+${v.pBias}) elseif ${v.b}==1 then return else return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.a}+${v.b}-2+${v.pBias}) end`,
+      EQ: `if((${R(v.b)}==${R(v.c)})~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      LT: `if((${R(v.b)}<${R(v.c)})~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      LE: `if((${R(v.b)}<=${R(v.c)})~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      TEST: `if(not ${R(v.a)})==(${v.c}~=0)then ${v.pc}=${v.pc}+1 end`,
+      CALL: opts.registerPermutation
+        ? `local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);local ${v.t4}={};for ${v.i}=1,${v.t1} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}`)} end;local ${v.t2},${v.t3}=${v.packFn}(${R(v.a)}(${v.unpack}(${v.t4},1,${v.t1})));` +
+          `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 ` +
+          `else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end`
+        : `local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);local ${v.t2},${v.t3}=${v.packFn}(${R(v.a)}(${v.unpack}(${v.R},${v.a}+1+${v.pBias},${v.a}+${v.t1}+${v.pBias})));` +
+          `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 ` +
+          `else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end`,
+      RETURN: opts.registerPermutation
+        ? `${v.closeUp}(0);if ${v.b}==0 then local ${v.t4}={};local ${v.t5}=${v.top}-${v.a}+1;for ${v.i}=1,${v.t5} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}-1`)} end;return ${v.unpack}(${v.t4},1,${v.t5}) elseif ${v.b}==1 then return else local ${v.t4}={};local ${v.t5}=${v.b}-1;for ${v.i}=1,${v.t5} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}-1`)} end;return ${v.unpack}(${v.t4},1,${v.t5}) end`
+        : `${v.closeUp}(0);if ${v.b}==0 then return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.top}+${v.pBias}) elseif ${v.b}==1 then return else return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.a}+${v.b}-2+${v.pBias}) end`,
       CLOSURE: `local ${v.t1}=${v.protos}[${v.b}+1];local ${v.t2}={};for ${v.i}=1,#${v.t1}[${idxUpvals}] do local ${v.t3}=${v.t1}[${idxUpvals}][${v.i}];` +
-        `if ${v.t3}[1]==1 then local ${v.t4}=${v.t3}[2];local ${v.t5}=${v.openUp}[${v.t4}];if not ${v.t5} then ${v.t5}={0,${v.R},${v.t4}+${v.pBias}};${v.openUp}[${v.t4}]=${v.t5} end;${v.t2}[${v.i}]=${v.t5} ` +
-        `else ${v.t2}[${v.i}]=${v.upvals}[${v.t3}[2]+1] end end;${v.R}[${v.a}+${v.pBias}]=${v.exec}(${v.t1},${v.env},${v.t2})`,
-      VARARG: `local ${v.t1}=${v.b}==0 and #${v.args} or(${v.b}-1);for ${v.i}=1,${v.t1} do ${v.R}[${v.a}+${v.i}-1+${v.pBias}]=${v.args}[${v.i}] end;if ${v.b}==0 then ${v.top}=${v.a}+${v.t1}-1 end`,
-      FORPREP: `${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.a}+${v.pBias}]-${v.R}[${v.a}+2+${v.pBias}];${v.pc}=${v.pc}+${v.b}`,
-      FORLOOP: `local ${v.t1}=${v.R}[${v.a}+2+${v.pBias}];local ${v.t2}=${v.R}[${v.a}+${v.pBias}]+${v.t1};${v.R}[${v.a}+${v.pBias}]=${v.t2};local ${v.t3}=${v.R}[${v.a}+1+${v.pBias}];` +
-        `if(${v.t1}>0 and ${v.t2}<=${v.t3})or(${v.t1}<=0 and ${v.t2}>=${v.t3})then ${v.pc}=${v.pc}+${v.b};${v.R}[${v.a}+3+${v.pBias}]=${v.t2} end`,
-      TFORLOOP: `if ${v.type}(${v.R}[${v.a}+${v.pBias}])=="table" then local ${v.t3}=${v.getmetatable}(${v.R}[${v.a}+${v.pBias}]);if not(${v.t3} and ${v.t3}.__call)then ${v.R}[${v.a}+1+${v.pBias}]=${v.R}[${v.a}+${v.pBias}];${v.R}[${v.a}+${v.pBias}]=next;${v.R}[${v.a}+2+${v.pBias}]=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${v.R}[${v.a}+${v.pBias}](${v.R}[${v.a}+1+${v.pBias}],${v.R}[${v.a}+2+${v.pBias}]));` +
-        `for ${v.i}=1,${v.c} do ${v.R}[${v.a}+2+${v.i}+${v.pBias}]=${v.t1}[${v.i}] end;` +
-        `if ${v.R}[${v.a}+3+${v.pBias}]~=nil then ${v.R}[${v.a}+2+${v.pBias}]=${v.R}[${v.a}+3+${v.pBias}] else ${v.pc}=${v.pc}+1 end`,
-      SUPER_GETG_LOADK: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${v.R}[${v.a}+${v.pBias}]=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}];${v.R}[${v.a}+1+${v.pBias}]=${getConstExpr(`${v.c}+1`)}`,
+        `if ${v.t3}[1]==1 then local ${v.t4}=${v.t3}[2];local ${v.t5}=${v.openUp}[${v.t4}];if not ${v.t5} then ${v.t5}={0,${v.R},${regSlot(v.t4)}};${v.openUp}[${v.t4}]=${v.t5} end;${v.t2}[${v.i}]=${v.t5} ` +
+        `else ${v.t2}[${v.i}]=${v.upvals}[${v.t3}[2]+1] end end;${R(v.a)}=${v.exec}(${v.t1},${v.env},${v.t2})`,
+      VARARG: `local ${v.t1}=${v.b}==0 and #${v.args} or(${v.b}-1);for ${v.i}=1,${v.t1} do ${R(`${v.a}+${v.i}-1`)}=${v.args}[${v.i}] end;if ${v.b}==0 then ${v.top}=${v.a}+${v.t1}-1 end`,
+      FORPREP: `${R(v.a)}=${R(v.a)}-${R(`${v.a}+2`)};${v.pc}=${v.pc}+${v.b}`,
+      FORLOOP: `local ${v.t1}=${R(`${v.a}+2`)};local ${v.t2}=${R(v.a)}+${v.t1};${R(v.a)}=${v.t2};local ${v.t3}=${R(`${v.a}+1`)};` +
+        `if(${v.t1}>0 and ${v.t2}<=${v.t3})or(${v.t1}<=0 and ${v.t2}>=${v.t3})then ${v.pc}=${v.pc}+${v.b};${R(`${v.a}+3`)}=${v.t2} end`,
+      TFORLOOP: `if ${v.type}(${R(v.a)})=="table" then local ${v.t3}=${v.getmetatable}(${R(v.a)});if not(${v.t3} and ${v.t3}.__call)then ${R(`${v.a}+1`)}=${R(v.a)};${R(v.a)}=next;${R(`${v.a}+2`)}=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${R(v.a)}(${R(`${v.a}+1`)},${R(`${v.a}+2`)}));` +
+        `for ${v.i}=1,${v.c} do ${R(`${v.a}+2+${v.i}`)}=${v.t1}[${v.i}] end;` +
+        `if ${R(`${v.a}+3`)}~=nil then ${R(`${v.a}+2`)}=${R(`${v.a}+3`)} else ${v.pc}=${v.pc}+1 end`,
+      SUPER_GETG_LOADK: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${R(v.a)}=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}];${R(`${v.a}+1`)}=${getConstExpr(`${v.c}+1`)}`,
       SUPER_LOADK_RET: `${v.closeUp}(0);return ${getConstExpr(`${v.b}+1`)}`
     };
 
@@ -2081,6 +2364,17 @@
       bodyParts.push(`if ${v.type}(${v.pcallFn})~=${encApiKey('function')} or ${v.type}(${v.sbyte})~=${encApiKey('function')} or ${v.type}(${v.tconcat})~=${encApiKey('function')} or ${v.type}(${v.getmetatable})~=${encApiKey('function')} then return nil end;`);
       bodyParts.push(`local ${v.dbgTbl}=${v.env}[${encApiKey('debug')}];if ${v.type}(${v.dbgTbl})==${encApiKey('table')} then local ${v.dbgInfo}=${v.dbgTbl}[${encApiKey('getinfo')}];if ${v.type}(${v.dbgInfo})==${encApiKey('function')} then local ${v.t4},${v.chkRef}=${v.pcallFn}(${v.dbgInfo},${v.type},"S");if ${v.t4} and ${v.chkRef} and ${v.chkRef}.what then local ${v.chkFns}={${v.pcallFn},${v.sbyte},${v.schar},${v.tconcat},${v.tonumber},${v.select},${v.getmetatable}};for ${v.i}=1,#${v.chkFns} do local ${v.chkOk},${v.chkInfo}=${v.pcallFn}(${v.dbgInfo},${v.chkFns}[${v.i}],"S");if ${v.chkOk} and ${v.chkInfo} and ${v.chkInfo}.what and ${v.chkInfo}.what~=${v.chkRef}.what then return nil end end end end end;`);
     }
+    // Optional Roblox PlaceId Lock (encrypted game.PlaceId check)
+    const allowedPlaceIds = opts.placeIdLock
+      ? opts.placeIdLock.split(/[,\s]+/).map(x => Number(x)).filter(x => Number.isFinite(x) && x > 0)
+      : [];
+    if (allowedPlaceIds.length > 0 && !options._isStage2) {
+      const checks = allowedPlaceIds.map(pid => `${v.pidVal}~=${obfNum(pid)}`).join(' and ');
+      bodyParts.push(`local ${v.gmRef}=${v.env}[${encApiKey('game')}];local ${v.pidVal}=(${v.type}(${v.gmRef})==${encApiKey('userdata')} or ${v.type}(${v.gmRef})==${encApiKey('table')})and ${v.gmRef}[${encApiKey('PlaceId')}]or nil;if ${checks} then return nil end;`);
+    }
+    if (opts.antiTiming) {
+      bodyParts.push(`local ${v.osTbl}=${v.env}[${encApiKey('os')}];local ${v.clkFn}=(${v.type}(${v.osTbl})==${encApiKey('table')} and ${v.type}(${v.osTbl}[${encApiKey('clock')}])==${encApiKey('function')})and ${v.osTbl}[${encApiKey('clock')}]or nil;local ${v.t0}=${v.clkFn} and ${v.clkFn}()or 0;`);
+    }
     // Interleaved payload + decoy chunk reconstruction
     bodyParts.push(`local ${v.chunkTbl}={${chunkPool.map(c => `"${c}"`).join(',')}};`);
     bodyParts.push(`local ${v.idxTbl}={${realIndices.map(idx => `${v.floor}(${obfNum(idx)})`).join(',')}};`);
@@ -2102,7 +2396,7 @@
     const stExit = rng.nextInt(931, 999);
 
     bodyParts.push(`local ${v.alpha}="${alpha}";`);
-    bodyParts.push(`local ${v.vmMat}=${v.tconcat}{${v.alpha},"|",${v.decoySbox},"|",${v.sboxRaw},"|",${v.tconcat}(${v.chunkTbl},"|"),"|",${v.tconcat}(${v.idxTbl},","),"|",${v.tconcat}({${v.opSaltVar},${v.tamperFlag},${lcgA},${lcgC},${streamMul},${feistelKey1},${feistelKey2},${fbMul},${fbAdd},${permA},${permB},${opSalt1},${opQuadSalt},${aSalt1},${aQuadSalt},${bSalt1},${cSalt1},${numMul},${idxOp},${idxA},${idxB},${idxC}},",")};`);
+    bodyParts.push(`local ${v.vmMat}=${v.tconcat}{${v.alpha},"|",${v.decoySbox},"|",${v.sboxRaw},"|",${v.tconcat}(${v.chunkTbl},"|"),"|",${v.tconcat}(${v.idxTbl},","),"|",${v.tconcat}({${v.opSaltVar},${v.tamperFlag},${rollMul},${rollAdd},${lcgA},${lcgC},${streamMul},${feistelKey1},${feistelKey2},${fbMul},${fbAdd},${permA},${permB},${opSalt1},${opQuadSalt},${aSalt1},${aQuadSalt},${bSalt1},${cSalt1},${numMul},${idxOp},${idxA},${idxB},${idxC}},",")};`);
     bodyParts.push(`local ${v.vmChk}=370085;for ${v.i}=1,#${v.vmMat} do ${v.vmChk}=${v.bxor}(${v.vmChk},${v.sbyte}(${v.vmMat},${v.i}));${v.vmChk}=(${v.vmChk}*${chkPrime})%1048576 end;if ${v.vmChk}~=${vmHash >>> 0} then return nil end;`);
     bodyParts.push(`local ${v.alphaMap}={};for ${v.i}=1,64 do ${v.alphaMap}[${v.sbyte}(${v.alpha},${v.i})]=${v.i}-1 end;`);
     bodyParts.push(`local ${v.raw}={};local ${v.pad}=${obfNum(padLen)};local ${v.state}=${stInit};local ${v.key}=${masterKey};local ${v.chk}=${chkInit & 0xFFFFF};`);
@@ -2142,6 +2436,9 @@
       }
     }
 
+    if (opts.antiTiming) {
+      bodyParts.push(`if ${v.clkFn} and(${v.clkFn}()-${v.t0})>5.0 then return nil end;`);
+    }
     // Bind dynamic opSalt2 to checksum!
     bodyParts.push(`local ${v.rtSig}=${opts.antiSpy ? `((${v.type}(${v.pcallFn})=="function" and 17 or 3)+(${v.type}(${v.sbyte})=="function" and 31 or 5)+(${v.type}(${v.tconcat})=="function" and 47 or 7)+(${v.sbyte}("A")==65 and 73 or 11))` : '0'};local ${v.opSalt2Dyn}=${v.bxor}(${v.bxor}(${opSalt2Bound},${v.band}(${v.chk},255)),${v.rtSig});local ${v.aSalt2Dyn}=${v.bxor}(${aSalt2Bound},${v.band}(${v.vmChk},65535));`);
 
@@ -2156,17 +2453,18 @@
 
     if (opts.constantEncryption) {
       bodyParts.push(`local function ${v.rstr}()local ${v.sl}=${v.ru32}();local ${v.sk}=${v.bxor}(${v.ru8}(),${strSeedXor});local ${v.st}={};for ${v.i}=1,${v.sl} do ${v.st}[${v.i}]=${v.ru8}() end;return{${strMarker},${v.sk},${v.st}} end;`);
-      bodyParts.push(`local function ${v.decStr}(${v.p_cs},${v.t1})local ${v.t2}=${v.p_cs}[${v.t1}];if ${v.t2}==nil then ${v.trapFn}();return "" end;if ${v.type}(${v.t2})=="table" and ${v.t2}[1]==${strMarker} then local ${v.t3}=${v.t2}[2];local ${v.t4}=${v.t2}[3];local ${v.t5}={};local ${v.t6}=#${v.t4};for ${v.i}=1,${v.t6} do ${v.t5}[${v.t6}-${v.i}+1]=${v.schar}(${v.bxor}(${v.t4}[${v.i}],(${v.t3}+(${v.i}-1)*${strMul})%256)) end;${v.t2}=${v.tconcat}(${v.t5});${v.p_cs}[${v.t1}]=${v.t2} end;return ${v.t2} end;`);
+      bodyParts.push(`local function ${v.decStr}(${v.p_cs},${v.t1})local ${v.t2}=${v.p_cs}[${v.t1}];if ${v.t2}==nil then ${v.trapFn}();return "" end;if ${v.type}(${v.t2})=="table" then if ${v.t2}[1]==${strMarker} then local ${v.t3}=${v.t2}[2];local ${v.t4}=${v.t2}[3];local ${v.t5}={};local ${v.t6}=#${v.t4};for ${v.i}=1,${v.t6} do ${v.t5}[${v.t6}-${v.i}+1]=${v.schar}(${v.bxor}(${v.t4}[${v.i}],(${v.t3}+(${v.i}-1)*${strMul})%256)) end;${v.t2}=${v.tconcat}(${v.t5});${v.p_cs}[${v.t1}]=${v.t2} elseif ${v.t2}[1]==${strSplitMarker} then local ${v.shBuf}={};local ${v.shT}=${v.t2}[2];for ${v.shI}=1,#${v.shT} do local ${v.t3}=${v.shT}[${v.shI}][2];local ${v.t4}=${v.shT}[${v.shI}][3];local ${v.t5}={};local ${v.t6}=#${v.t4};for ${v.i}=1,${v.t6} do ${v.t5}[${v.t6}-${v.i}+1]=${v.schar}(${v.bxor}(${v.t4}[${v.i}],(${v.t3}+(${v.i}-1)*${strMul})%256)) end;${v.shBuf}[${v.shI}]=${v.tconcat}(${v.t5}) end;${v.t2}=${v.tconcat}(${v.shBuf});${v.p_cs}[${v.t1}]=${v.t2} end end;return ${v.t2} end;`);
     } else {
       bodyParts.push(`local function ${v.rstr}()local ${v.sl}=${v.ru32}();local ${v.sk}=${v.bxor}(${v.ru8}(),${strSeedXor});local ${v.st}={};for ${v.i}=1,${v.sl} do ${v.st}[${v.sl}-${v.i}+1]=${v.schar}(${v.bxor}(${v.ru8}(),(${v.sk}+(${v.i}-1)*${strMul})%256)) end;return ${v.tconcat}(${v.st}) end;`);
     }
 
-    bodyParts.push(`local function ${v.rproto}()local ${v.p_np},${v.p_va},${v.p_ms},${v.p_psalt},${v.p_pbias}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru32}();` +
-      `local ${v.p_nc}=${v.ru32}();local ${v.p_cs}={};for ${v.i}=1,${v.p_nc} do local ${v.p_ct}=${v.ru8}();if ${v.p_ct}==${tagNum} then ${v.p_cs}[${v.i}]=${v.rf64}() elseif ${v.p_ct}==${tagStr} then ${v.p_cs}[${v.i}]=${v.rstr}() end end;` +
+    bodyParts.push(`local function ${v.rproto}()local ${v.p_np},${v.p_va},${v.p_ms},${v.p_psalt},${v.p_pbias},${v.p_pstride},${v.p_pmod}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru32}(),${v.ru8}(),${v.ru32}();` +
+      `local ${v.p_nc}=${v.ru32}();local ${v.p_cs}={};for ${v.i}=1,${v.p_nc} do local ${v.p_ct}=${v.ru8}();if ${v.p_ct}==${tagNum} then ${v.p_cs}[${v.i}]=${v.rf64}() elseif ${v.p_ct}==${tagStr} then ${v.p_cs}[${v.i}]=${v.rstr}() elseif ${v.p_ct}==${tagStrSplit} then local ${v.shN}=${v.ru8}();local ${v.shT}={};for ${v.shI}=1,${v.shN} do ${v.shT}[${v.shI}]=${v.rstr}() end;${v.p_cs}[${v.i}]={${strSplitMarker},${v.shT}} end end;` +
       `local ${v.p_nu}=${v.ru32}();local ${v.p_us}={};for ${v.i}=1,${v.p_nu} do ${v.p_us}[${v.i}]={${v.ru8}(),${v.ru8}()} end;` +
+      `local ${v.p_rn}=${v.ru32}();local ${v.p_rs}={};for ${v.i}=1,${v.p_rn} do local ${v.p_rk}=${v.ru32}();${v.p_rs}[${v.p_rk}]=${v.ru8}() end;` +
       `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};for ${v.i}=1,${v.p_ni} do local ${v.p_it}={};${v.p_it}[${idxOp}]=${v.ru8}();${v.p_it}[${idxA}]=${v.ru32}();${v.p_it}[${idxB}]=${v.ru32}();${v.p_it}[${idxC}]=${v.ru32}();${v.p_cd}[${v.i}]=${v.p_it} end;` +
       `local ${v.p_npr}=${v.ru32}();local ${v.p_ps}={};for ${v.i}=1,${v.p_npr} do ${v.p_ps}[${v.i}]=${v.rproto}() end;` +
-      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};return ${v.p_res} end;`);
+      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};${v.p_res}[${idxPStride}]=${v.p_pstride};${v.p_res}[${idxPMod}]=${v.p_pmod};${v.p_res}[${idxRSync}]=${v.p_rs};return ${v.p_res} end;`);
 
     // Wrap proto decoding in pcall so structural corruption prints "hell nahhhh"
     bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then return nil end;`);
@@ -2176,13 +2474,16 @@
     bodyParts.push(`local function ${v.writeUp}(${v.uArg},${v.uVal})if ${v.uArg}[1]==1 then ${v.uArg}[2]=${v.uVal} else ${v.uArg}[2][${v.uArg}[3]]=${v.uVal} end end;`);
 
     bodyParts.push(`local function ${v.exec}(${v.proto},${v.env},${v.upvals})return function(...)`);
-    bodyParts.push(`local ${v.R}={};local ${v.args}={};local ${v.narg}=${v.select}("#",...);local ${v.np}=${v.proto}[${idxParams}];local ${v.pSalt}=${v.proto}[${idxPSalt}];local ${v.pBias}=${v.proto}[${idxPBias}];` +
-      `for ${v.i}=1,${v.np} do ${v.R}[${v.i}-1+${v.pBias}]=${v.select}(${v.i},...) end;` +
+    bodyParts.push(`local ${v.R}={};${isStackVm ? `local ${v.S}={};local ${v.sp}=0;` : ''}local ${v.args}={};local ${v.narg}=${v.select}("#",...);local ${v.np}=${v.proto}[${idxParams}];local ${v.pSalt}=${v.proto}[${idxPSalt}];local ${v.pBias}=${v.proto}[${idxPBias}];` +
+      (opts.registerPermutation ? `local ${v.pStride}=${v.proto}[${idxPStride}];local ${v.pMod}=${v.proto}[${idxPMod}];local function ${v.rmFn}(${v.rmArg})return(${v.rmArg}*${v.pStride}+${v.pBias})%${v.pMod} end;` : '') +
+      `for ${v.i}=1,${v.np} do ${R(`${v.i}-1`)}=${v.select}(${v.i},...) end;` +
       `if ${v.proto}[${idxVararg}]==1 then for ${v.i}=${v.np}+1,${v.narg} do ${v.args}[${v.i}-${v.np}]=${v.select}(${v.i},...) end end;` +
-      `local ${v.consts}=${v.proto}[${idxConsts}];local ${v.code}=${v.proto}[${idxCode}];local ${v.protos}=${v.proto}[${idxProtos}];local ${v.pc}=1;local ${v.top}=0;local ${v.openUp}={};` +
+      `local ${v.consts}=${v.proto}[${idxConsts}];local ${v.code}=${v.proto}[${idxCode}];local ${v.protos}=${v.proto}[${idxProtos}];local ${v.rSync}=${v.proto}[${idxRSync}];local ${v.roll}=0;local ${v.pc}=1;local ${v.top}=0;local ${v.openUp}={};` +
       `local function ${v.closeUp}(${v.cFrom})for ${v.ck},${v.cu} in ${v.pairsFn}(${v.openUp})do if ${v.ck}>=${v.cFrom} then ${v.cu}[1]=1;${v.cu}[2]=${v.R}[${v.cu}[3]];${v.openUp}[${v.ck}]=nil end end end;` +
       `while ${opaqueTrue()} do local ${v.ins}=${v.code}[${v.pc}];if ${v.type}(${v.ins})~=${encApiKey('table')} then ${v.trapFn}();return end;` +
-      `local ${v.pcMod}=${v.pc}%251;local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${opSalt1}+${v.pcMod}*${v.pcMod}*${opQuadSalt}+${v.opSalt2Dyn}+${v.pSalt})%256);` +
+      (opts.rollingOpcodes ? `local ${v.rsVal}=${v.rSync}[${v.pc}];if ${v.rsVal} then ${v.roll}=${v.rsVal} end;` : '') +
+      `local ${v.pcMod}=${v.pc}%251;local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${opSalt1}+${v.pcMod}*${v.pcMod}*${opQuadSalt}+${v.opSalt2Dyn}+${v.pSalt}+${v.roll})%256);` +
+      (opts.rollingOpcodes ? `${v.roll}=(${v.roll}*${rollMul}+${v.op}+${rollAdd})%256;` : '') +
       `local ${v.a}=(${v.ins}[${idxA}]-(${v.pc}*${aSalt1}+${v.pcMod}*${v.pcMod}*${aQuadSalt}+${v.aSalt2Dyn}))%4294967296;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
       `local ${v.b}=(${v.ins}[${idxB}]-(${v.pc}*${bSalt1}+${bSalt2}))%4294967296;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
       `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${cSalt1}+${cSalt2}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
@@ -2210,6 +2511,8 @@
       let stage2 = obfuscate(stage1, {
         ...options,
         doubleVmify: false,
+        _isStage2: true,
+        vmArch: opts.heterogeneousVm ? 'stack' : 'register',
         watermark: '',
         seed: (seed ^ 0x5A5A5A5A) >>> 0
       });
@@ -2222,5 +2525,5 @@
     return stage1;
   }
 
-  return { obfuscate, tokenize, parse, compileChunk };
+  return { obfuscate, tokenize, parse, compileChunk, extractForensicId, bundleModules };
 }));
