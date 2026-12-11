@@ -45,6 +45,35 @@ pub fn encrypt_vm_payload(
 }
 
 #[wasm_bindgen]
+pub fn apply_v8_crypto_layers(
+    input: &[u8],
+    fb_mul: u32,
+    fb_add: u32,
+    perm_a: u32,
+    perm_b: u32,
+) -> Vec<u8> {
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut buf = input.to_vec();
+    // Round 4: Rolling non-linear byte feedback
+    for i in 1..n {
+        let fb = ((buf[i - 1] as u32).wrapping_mul(fb_mul).wrapping_add(fb_add) & 0xFF) as u8;
+        buf[i] ^= fb;
+    }
+    // Round 5: Affine bijective byte-position permutation
+    let mut out = vec![0u8; n];
+    let pa = (perm_a as usize) % n;
+    let pb = (perm_b as usize) % n;
+    for i in 0..n {
+        let dst = (i.wrapping_mul(pa).wrapping_add(pb)) % n;
+        out[dst] = buf[i];
+    }
+    out
+}
+
+#[wasm_bindgen]
 pub fn base64_encode_custom(bytes: &[u8], alpha: &[u8]) -> String {
     if alpha.len() < 64 {
         return String::new();
@@ -111,6 +140,53 @@ pub fn encode_proto_instructions(
 }
 
 #[wasm_bindgen]
+pub fn encode_proto_instructions_v8(
+    raw_ops: &[u8],
+    raw_a: &[u32],
+    raw_b: &[u32],
+    raw_c: &[u32],
+    op_salt1: u32,
+    op_quad_salt: u32,
+    op_salt2: u32,
+    proto_op_salt: u32,
+    a_salt1: u32,
+    a_quad_salt: u32,
+    a_salt2: u32,
+    b_salt1: u32,
+    b_salt2: u32,
+    c_salt1: u32,
+    c_salt2: u32,
+) -> Vec<u8> {
+    let count = raw_ops.len();
+    let mut out = Vec::with_capacity(count * 13);
+    for idx in 0..count {
+        let pc1 = (idx as u32) + 1;
+        let pc_mod = pc1 % 251;
+        let pc_sq = pc_mod.wrapping_mul(pc_mod);
+        let mask = (pc1
+            .wrapping_mul(op_salt1)
+            .wrapping_add(pc_sq.wrapping_mul(op_quad_salt))
+            .wrapping_add(op_salt2)
+            .wrapping_add(proto_op_salt))
+            & 0xFF;
+        let masked_op = raw_ops[idx] ^ (mask as u8);
+        let enc_a = raw_a[idx].wrapping_add(
+            pc1.wrapping_mul(a_salt1)
+                .wrapping_add(pc_sq.wrapping_mul(a_quad_salt))
+                .wrapping_add(a_salt2),
+        );
+        let enc_b = raw_b[idx].wrapping_add(pc1.wrapping_mul(b_salt1).wrapping_add(b_salt2));
+        let enc_c = raw_c[idx].wrapping_add(pc1.wrapping_mul(c_salt1).wrapping_add(c_salt2));
+
+        out.push(masked_op);
+        out.extend_from_slice(&enc_a.to_le_bytes());
+        out.extend_from_slice(&enc_b.to_le_bytes());
+        out.extend_from_slice(&enc_c.to_le_bytes());
+    }
+    out
+}
+
+#[wasm_bindgen]
 pub fn shuffle_u8_array(input: &[u8], seed: u32) -> Vec<u8> {
     let mut arr = input.to_vec();
     let mut s = if seed == 0 { 0x9E3779B9 } else { seed };
@@ -139,6 +215,29 @@ mod tests {
     }
 
     #[test]
+    fn test_v8_crypto_layers_roundtrip() {
+        let data = vec![11u8, 22, 33, 44, 55, 66, 77];
+        let n = data.len();
+        let fb_mul = 13u32;
+        let fb_add = 29u32;
+        let perm_a = 3u32; // gcd(3, 7) == 1
+        let perm_b = 2u32;
+        let enc = apply_v8_crypto_layers(&data, fb_mul, fb_add, perm_a, perm_b);
+        assert_eq!(enc.len(), n);
+        // Un-permute
+        let mut unperm = vec![0u8; n];
+        for i in 0..n {
+            unperm[i] = enc[(i * (perm_a as usize) + (perm_b as usize)) % n];
+        }
+        // Reverse rolling feedback
+        for i in (1..n).rev() {
+            let fb = ((unperm[i - 1] as u32).wrapping_mul(fb_mul).wrapping_add(fb_add) & 0xFF) as u8;
+            unperm[i] ^= fb;
+        }
+        assert_eq!(unperm, data);
+    }
+
+    #[test]
     fn test_base64_custom() {
         let alpha = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_~";
         let encoded = base64_encode_custom(b"abc", alpha);
@@ -157,5 +256,13 @@ mod tests {
             7, 13, 29, 11, 1000, 13, 2000, 17, 3000,
         );
         assert_eq!(enc.len(), 26);
+        let enc_v8 = encode_proto_instructions_v8(
+            &[1, 2],
+            &[10, 20],
+            &[30, 40],
+            &[50, 60],
+            7, 5, 13, 29, 11, 3, 1000, 13, 2000, 17, 3000,
+        );
+        assert_eq!(enc_v8.len(), 26);
     }
 }
